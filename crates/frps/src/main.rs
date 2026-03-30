@@ -10,9 +10,8 @@ struct Cli {
     verify: bool,
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() {
     let _cli = Cli::parse();
     tracing_subscriber::fmt::init();
     tracing::info!("frps starting...");
-    Ok(())
 }
