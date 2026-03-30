@@ -1,0 +1,75 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/frps",
+    "crates/frpc",
+    "crates/frp-common",
+    "crates/frp-server",
+    "crates/frp-client",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/fatedier/frp"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+similar_names = "allow"
+
+[workspace.dependencies]
+# 异步运行时
+tokio = { version = "1", features = ["full"] }
+
+# 序列化
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+serde_yaml = "0.9"
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# 日志
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# 错误处理
+anyhow = "1"
+thiserror = "2"
+
+# 工具
+uuid = { version = "1", features = ["v4"] }
+bytes = "1"
+dashmap = "6"
+
+# 网络
+tokio-rustls = "0.26"
+rustls = "0.23"
+rcgen = "0.13"
+
+# QUIC
+quinn = "0.11"
+
+# WebSocket
+tokio-tungstenite = "0.26"
+
+# 加密
+aes = "0.8"
+cfb-mode = "0.8"
+
+# 压缩
+snap = "1"
+
+# 内部 crate
+frp-common = { path = "crates/frp-common" }
+frp-server = { path = "crates/frp-server" }
+frp-client = { path = "crates/frp-client" }

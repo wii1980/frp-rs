@@ -1,0 +1,21 @@
+[package]
+name = "frpc"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "frpc"
+path = "src/main.rs"
+
+[dependencies]
+frp-client = { workspace = true }
+frp-common = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+
+[lints]
+workspace = true
