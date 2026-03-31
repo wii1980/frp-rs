@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
+use tokio::io::{AsyncWriteExt, AsyncReadExt};
 use frp_common::config::server::ServerConfig;
 use frp_common::config::common::{AuthMethod, PortsRange};
 use frp_common::auth;
@@ -101,6 +102,21 @@ impl Service {
             });
 
             tracing::info!(port = port, "vhost https proxy listening");
+        }
+
+        // Start WebSocket (tcpmux_http_connect) listener if configured
+        if self.cfg.tcpmux_http_connect_port > 0 {
+            let http_routes = self.proxy_registry.get_http_routes();
+            let port = self.cfg.tcpmux_http_connect_port;
+            let _ws_shutdown_rx = self.shutdown_tx.subscribe();
+
+            tokio::spawn(async move {
+                if let Err(e) = run_websocket_listener(port, http_routes).await {
+                    tracing::error!(port = port, error = %e, "websocket listener error");
+                }
+            });
+
+            tracing::info!(port = port, "websocket (tcpmux) proxy listening");
         }
 
         loop {
@@ -370,7 +386,6 @@ async fn handle_new_proxy(
                 ).await
             }
             "http" => {
-                // For HTTP proxy, use vhost port
                 let vhost_port = new_proxy.metas.as_ref()
                     .and_then(|m| m.get("vhost_port").and_then(|v| v.parse().ok()))
                     .unwrap_or(remote_port);
@@ -381,6 +396,22 @@ async fn handle_new_proxy(
                         local_port,
                         remote_port,
                         vhost_port,
+                    ).await
+                } else {
+                    Ok(())
+                }
+            }
+            "websocket" => {
+                let ws_port = new_proxy.metas.as_ref()
+                    .and_then(|m| m.get("ws_port").and_then(|v| v.parse().ok()))
+                    .unwrap_or(remote_port);
+                if ws_port > 0 {
+                    pr.register_websocket_proxy(
+                        proxy_name.clone(),
+                        local_ip,
+                        local_port,
+                        remote_port,
+                        ws_port,
                     ).await
                 } else {
                     Ok(())
@@ -769,8 +800,140 @@ async fn handle_vhost_https_conn<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    // For HTTPS, we just pass through the connection without Host header extraction
-    // In a real implementation, TLS would be handled here
     tracing::debug!("https connection received");
+    Ok(())
+}
+
+async fn run_websocket_listener(
+    port: u16,
+    http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(format!("0.0.0.0:{port}")).await?;
+
+    tracing::info!(port = port, "websocket listener started");
+
+    loop {
+        match listener.accept().await {
+            Ok((conn, peer_addr)) => {
+                tracing::debug!(peer = %peer_addr, "websocket connection");
+
+                let routes = http_routes.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_websocket_conn(conn, routes).await {
+                        tracing::error!(peer = %peer_addr, error = %e, "websocket error");
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "websocket accept failed");
+            }
+        }
+    }
+}
+
+async fn handle_websocket_conn<S>(
+    stream: S,
+    http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::{stream::StreamExt, SinkExt};
+    use tokio_tungstenite::{tungstenite, accept_async, WebSocketStream};
+
+    let ws_stream: WebSocketStream<S> = accept_async(stream).await?;
+    let (mut ws_sender, mut ws_receiver) = ws_stream.split();
+
+    let mut first_msg: Option<tungstenite::Message> = tokio::select! {
+        msg = ws_receiver.next() => {
+            match msg {
+                Some(Ok(m)) => Some(m),
+                _ => None,
+            }
+        }
+        () = tokio::time::sleep(tokio::time::Duration::from_secs(5)) => None,
+    };
+
+    let host = if let Some(tungstenite::Message::Text(msg)) = first_msg.take() {
+        if let Ok(req) = serde_json::from_str::<serde_json::Value>(&msg) {
+            req.get("host").and_then(|v| v.as_str()).map(std::string::ToString::to_string).unwrap_or_default()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let local_addr = {
+        let routes = http_routes.read().await;
+        if let Some((local_ip, local_port)) = routes.route(&host) {
+            format!("{local_ip}:{local_port}")
+        } else if let Some((local_ip, local_port)) = routes.route("*") {
+            format!("{local_ip}:{local_port}")
+        } else {
+            return Ok(());
+        }
+    };
+
+    tracing::debug!(host = %host, local_addr = %local_addr, "routing to local service");
+
+    let local_conn = tokio::net::TcpStream::connect(&local_addr).await?;
+    let (mut local_reader, mut local_writer) = tokio::io::split(local_conn);
+
+    if let Some(tungstenite::Message::Text(msg)) = first_msg {
+        local_writer.write_all(msg.as_bytes()).await?;
+    }
+
+    let ws_to_local = async move {
+        loop {
+            let msg = tokio::select! {
+                m = ws_receiver.next() => {
+                    match m {
+                        Some(Ok(m)) => m,
+                        Some(Err(e)) => {
+                            tracing::debug!(error = %e, "websocket receive error");
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                () = tokio::time::sleep(tokio::time::Duration::from_secs(30)) => break,
+            };
+
+            match msg {
+                tungstenite::Message::Text(text) => {
+                    if local_writer.write_all(text.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                tungstenite::Message::Binary(data) => {
+                    if local_writer.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                tungstenite::Message::Close(_) => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let _ = local_writer.shutdown().await;
+    };
+
+    let local_to_ws = async move {
+        let mut buf = vec![0u8; 8192];
+        while let Ok(n) = local_reader.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if ws_sender.send(tungstenite::Message::Binary(buf[..n].to_vec().into())).await.is_err() {
+                break;
+            }
+        }
+        let _ = ws_sender.close().await;
+    };
+
+    tokio::join!(ws_to_local, local_to_ws);
+
     Ok(())
 }

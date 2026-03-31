@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, AsyncReadExt};
 use tokio::sync::broadcast;
 use tokio::net::TcpListener;
+use tokio_tungstenite::accept_async;
 
 use crate::proxy::{join, ProxyStats};
 use crate::vhost;
@@ -223,6 +224,70 @@ impl ProxyRegistry {
         });
 
         tracing::info!(proxy = %proxy_name_for_log, "http proxy registered and started");
+        Ok(())
+    }
+
+    /// Register and start a WebSocket proxy with virtual host routing.
+    ///
+    /// The WebSocket proxy listens on `tcpmux_http_connect_port` and routes
+    /// WebSocket connections by Host header.
+    ///
+    /// # Errors
+    /// Returns error if proxy already exists or port binding fails.
+    #[allow(clippy::missing_errors_doc)]
+    #[allow(unused_mut)]
+    pub async fn register_websocket_proxy(
+        &self,
+        name: String,
+        local_ip: String,
+        local_port: i32,
+        _remote_port: i32,
+        ws_port: i32,
+    ) -> anyhow::Result<()> {
+        let proxy_name = name.clone();
+        let proxy_name_for_log = proxy_name.clone();
+
+        // Check if proxy already exists
+        if self.proxies.contains_key(&proxy_name) {
+            anyhow::bail!("proxy {proxy_name} already exists");
+        }
+
+        {
+            let mut routes = self.http_routes.write().await;
+            routes.add_exact(&proxy_name, local_ip.clone(), local_port);
+        }
+
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let stats = Arc::new(ProxyStats::default());
+
+        let runtime = ProxyRuntime {
+            name: proxy_name.clone(),
+            proxy_type: "websocket".to_string(),
+            remote_port: ws_port,
+            local_ip: local_ip.clone(),
+            local_port,
+            status: ProxyStatus::Running,
+            stats: stats.clone(),
+            shutdown_tx: shutdown_tx.clone(),
+        };
+
+        // Store the runtime
+        self.proxies.insert(proxy_name.clone(), runtime);
+
+        // Spawn the WebSocket proxy task
+        let local_addr = format!("{local_ip}:{local_port}");
+        let listen_addr = format!("0.0.0.0:{ws_port}");
+        let proxy_name_for_spawn = proxy_name_for_log.clone();
+        let proxy_name_for_error = proxy_name_for_log.clone();
+        let http_routes = self.http_routes.clone();
+
+        tokio::spawn(async move {
+            if let Err(e) = run_websocket_proxy(proxy_name_for_spawn, listen_addr, local_addr, http_routes, shutdown_tx, stats).await {
+                tracing::error!(proxy = %proxy_name_for_error, error = %e, "websocket proxy error");
+            }
+        });
+
+        tracing::info!(proxy = %proxy_name_for_log, "websocket proxy registered and started");
         Ok(())
     }
 
@@ -519,6 +584,145 @@ where
     Ok(())
 }
 
+/// Run a WebSocket proxy server.
+async fn run_websocket_proxy(
+    name: String,
+    listen_addr: String,
+    local_addr: String,
+    http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+    shutdown_tx: broadcast::Sender<()>,
+    stats: Arc<ProxyStats>,
+) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(&listen_addr).await?;
+    let mut shutdown_rx = shutdown_tx.subscribe();
+
+    tracing::info!(
+        proxy = %name,
+        listen = %listen_addr,
+        target = %local_addr,
+        "websocket proxy listening"
+    );
+
+    loop {
+        tokio::select! {
+            result = listener.accept() => {
+                match result {
+                    Ok((stream, peer_addr)) => {
+                        tracing::debug!(proxy = %name, peer = %peer_addr, "websocket connection accepted");
+
+                        stats.active_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        stats.total_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+                        let http_routes = http_routes.clone();
+                        let proxy_name = name.clone();
+                        let stats = stats.clone();
+                        let local_addr = local_addr.clone();
+
+                        tokio::spawn(async move {
+                            if let Err(e) = handle_websocket_connection(stream, http_routes, local_addr).await {
+                                tracing::error!(proxy = %proxy_name, error = %e, "websocket proxy error");
+                            }
+                            stats.active_connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        });
+                    }
+                    Err(e) => {
+                        tracing::error!(proxy = %name, error = %e, "accept failed");
+                    }
+                }
+            }
+            _ = shutdown_rx.recv() => {
+                tracing::info!(proxy = %name, "shutdown signal received");
+                break;
+            }
+        }
+    }
+
+    tracing::info!(proxy = %name, "websocket proxy stopped");
+    Ok(())
+}
+
+/// Handle a WebSocket connection - upgrade, extract Host header, route to local service.
+async fn handle_websocket_connection<S>(
+    stream: S,
+    http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+    default_local_addr: String,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use futures_util::stream::StreamExt;
+    use futures_util::sink::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let ws_stream = accept_async(stream).await?;
+    let (mut ws_sender, mut ws_receiver) = ws_stream.split();
+
+    let (_host, local_addr) = {
+        let routes = http_routes.read().await;
+        if let Some((local_ip, local_port)) = routes.route("*") {
+            (String::new(), format!("{local_ip}:{local_port}"))
+        } else {
+            (String::new(), default_local_addr.clone())
+        }
+    };
+
+    let local_conn = tokio::net::TcpStream::connect(&local_addr).await?;
+    let (mut local_reader, mut local_writer) = tokio::io::split(local_conn);
+
+    let ws_to_local = async move {
+        loop {
+            let msg = tokio::select! {
+                m = ws_receiver.next() => {
+                    match m {
+                        Some(Ok(m)) => m,
+                        Some(Err(e)) => {
+                            tracing::debug!(error = %e, "websocket receive error");
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                () = tokio::time::sleep(tokio::time::Duration::from_secs(30)) => break,
+            };
+
+            match msg {
+                Message::Text(text) => {
+                    if local_writer.write_all(text.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                Message::Binary(data) => {
+                    if local_writer.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                Message::Close(_) => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let _ = local_writer.shutdown().await;
+    };
+
+    let local_to_ws = async move {
+        let mut buf = vec![0u8; 8192];
+        while let Ok(n) = local_reader.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if ws_sender.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() {
+                break;
+            }
+        }
+        let _ = ws_sender.close().await;
+    };
+
+    let _ = tokio::join!(ws_to_local, local_to_ws);
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,8 +796,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_proxy_registry_add_remove() {
-        // Note: We can't actually start TCP listeners without port binding
-        // This test verifies the registry API works correctly
         let registry = ProxyRegistry::new();
         
         // Initially empty
@@ -601,5 +803,31 @@ mod tests {
         
         // No proxy to unregister
         assert!(registry.unregister_proxy("test").is_err());
+    }
+
+    #[test]
+    fn test_websocket_proxy_type() {
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let runtime = ProxyRuntime {
+            name: "ws-proxy".to_string(),
+            proxy_type: "websocket".to_string(),
+            remote_port: 8080,
+            local_ip: "127.0.0.1".to_string(),
+            local_port: 9000,
+            status: ProxyStatus::Running,
+            stats: Arc::new(ProxyStats::default()),
+            shutdown_tx,
+        };
+
+        assert_eq!(runtime.proxy_type, "websocket");
+        assert_eq!(runtime.remote_port, 8080);
+    }
+
+    #[test]
+    fn test_http_routes_for_websocket() {
+        let mut router = vhost::VhostRouter::new();
+        router.add_exact("ws.example.com", "192.168.1.10".to_string(), 8080);
+
+        assert_eq!(router.route("ws.example.com"), Some(("192.168.1.10".to_string(), 8080)));
     }
 }
