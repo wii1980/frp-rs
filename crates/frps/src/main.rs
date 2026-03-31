@@ -13,7 +13,8 @@ struct Cli {
     show: bool,
 }
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let cli = Cli::parse();
     tracing_subscriber::fmt::init();
 
@@ -29,7 +30,11 @@ fn main() {
                 println!("{cfg:#?}");
                 return;
             }
-            tracing::info!(bind = %cfg.bind_addr, port = cfg.bind_port, "frps starting...");
+            let service = frp_server::service::Service::new(cfg);
+            if let Err(e) = service.run().await {
+                tracing::error!("server error: {e}");
+                std::process::exit(1);
+            }
         }
         Err(e) => {
             tracing::error!("failed to load config: {e}");

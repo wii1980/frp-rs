@@ -17,7 +17,8 @@ enum Commands {
     Status,
 }
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let cli = Cli::parse();
     tracing_subscriber::fmt::init();
 
@@ -29,7 +30,11 @@ fn main() {
                 tracing::info!("config {config_path} is valid");
                 return;
             }
-            tracing::info!(server = %cfg.common.server_addr, port = cfg.common.server_port, proxies = cfg.proxies.len(), "frpc starting...");
+            let mut service = frp_client::service::Service::new(cfg);
+            if let Err(e) = service.run().await {
+                tracing::error!("client error: {e}");
+                std::process::exit(1);
+            }
         }
         Err(e) => {
             tracing::error!("failed to load config: {e}");
