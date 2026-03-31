@@ -189,4 +189,67 @@ mod tests {
         write_tls_first_byte(&mut stream).await.unwrap();
         handle.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn test_peek_returns_false_for_non_tls() {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"GET / HTTP/1.1").await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let is_tls = peek_tls_first_byte(&mut stream).await.unwrap();
+        assert!(!is_tls);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_consume_wrong_first_byte() {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(&[0x01]).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let result = consume_tls_first_byte(&mut stream).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("unexpected first byte"));
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_detect_first_byte_roundtrip() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let is_tls = peek_tls_first_byte(&mut stream).await.unwrap();
+            assert!(is_tls);
+            consume_tls_first_byte(&mut stream).await.unwrap();
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        write_tls_first_byte(&mut client).await.unwrap();
+        server_handle.await.unwrap();
+    }
 }

@@ -68,8 +68,14 @@ impl Default for ServerTransportConfig {
 pub struct TLSServerConfig {
     #[serde(default)]
     pub force: bool,
+    #[serde(default = "default_disable_custom_tls_first_byte")]
+    pub disable_custom_tls_first_byte: bool,
     #[serde(flatten)]
     pub inner: TLSConfig,
+}
+
+fn default_disable_custom_tls_first_byte() -> bool {
+    false
 }
 
 // ---------------------------------------------------------------------------

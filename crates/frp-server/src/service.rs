@@ -6,6 +6,7 @@ use frp_common::config::server::ServerConfig;
 use frp_common::config::common::{AuthMethod, PortsRange};
 use frp_common::auth;
 use frp_common::msg;
+use frp_common::transport::tls as tls_transport;
 use crate::control_manager::ControlManager;
 use crate::port_manager::PortManager;
 use crate::proxy_registry::ProxyRegistry;
@@ -132,6 +133,7 @@ impl Service {
                             let auth_method = self.cfg.auth.method.clone();
                             let additional_scopes = self.cfg.auth.additional_scopes.clone();
                             let token = self.cfg.auth.token.clone();
+                            let disable_custom_tls_first_byte = self.cfg.transport.tls.disable_custom_tls_first_byte;
                             let mut conn_shutdown_rx = self.shutdown_tx.subscribe();
 
                             tokio::spawn(async move {
@@ -141,7 +143,7 @@ impl Service {
                                 };
 
                                 tokio::select! {
-                                    result = handle_control_connection(stream, cm, pm, pr, verifier) => {
+                                    result = handle_control_connection(stream, cm, pm, pr, verifier, disable_custom_tls_first_byte) => {
                                         if let Err(e) = result {
                                             tracing::error!(error = %e, "control connection error");
                                         }
@@ -171,12 +173,31 @@ impl Service {
 
 /// Handle a control connection with full message loop.
 async fn handle_control_connection(
-    stream: tokio::net::TcpStream,
+    mut stream: tokio::net::TcpStream,
     cm: Arc<ControlManager>,
     pm: Arc<PortManager>,
     pr: Arc<ProxyRegistry>,
     verifier: Arc<dyn auth::Verifier + Send + Sync>,
+    disable_custom_tls_first_byte: bool,
 ) -> anyhow::Result<()> {
+    // Handle custom TLS first byte detection if enabled
+    if !disable_custom_tls_first_byte {
+        match tls_transport::peek_tls_first_byte(&mut stream).await {
+            Ok(true) => {
+                tracing::debug!("detected TLS first byte (0x17), consuming it");
+                if let Err(e) = tls_transport::consume_tls_first_byte(&mut stream).await {
+                    tracing::warn!(error = %e, "failed to consume TLS first byte");
+                }
+            }
+            Ok(false) => {
+                tracing::debug!("first byte is not TLS marker, treating as plain TCP");
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "failed to peek first byte, treating as plain TCP");
+            }
+        }
+    }
+
     let (reader, writer) = tokio::io::split(stream);
     let mut reader = tokio::io::BufReader::new(reader);
     let mut writer = tokio::io::BufWriter::new(writer);
