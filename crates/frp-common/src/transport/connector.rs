@@ -1,0 +1,186 @@
+use std::sync::Arc;
+use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
+use anyhow::Result;
+
+/// Trait alias for async read + write streams.
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+
+/// Enum-based connector for different transport protocols.
+pub enum Connector {
+    Tcp(TcpConnector),
+    Tls(TlsConnector),
+}
+
+impl Connector {
+    /// Connect to the target address.
+    ///
+    /// # Errors
+    /// Returns error if connection fails.
+    pub async fn connect(&self, addr: &str) -> Result<Box<dyn AsyncStream>> {
+        match self {
+            Connector::Tcp(connector) => connector.connect(addr).await,
+            Connector::Tls(connector) => connector.connect(addr).await,
+        }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Connector::Tcp(connector) => connector.name(),
+            Connector::Tls(connector) => connector.name(),
+        }
+    }
+}
+
+/// TCP connector implementation.
+pub struct TcpConnector {
+    name: String,
+}
+
+impl Default for TcpConnector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TcpConnector {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            name: "tcp".into(),
+        }
+    }
+
+    /// Connect to the target address.
+    ///
+    /// # Errors
+    /// Returns error if connection fails.
+    pub async fn connect(&self, addr: &str) -> Result<Box<dyn AsyncStream>> {
+        let stream = TcpStream::connect(addr).await?;
+        Ok(Box::new(stream))
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// TLS connector implementation.
+pub struct TlsConnector {
+    name: String,
+    server_name: String,
+    cert_path: Option<String>,
+    key_path: Option<String>,
+    ca_path: Option<String>,
+}
+
+impl TlsConnector {
+    #[must_use]
+    pub fn new(
+        server_name: String,
+        cert_path: Option<String>,
+        key_path: Option<String>,
+        ca_path: Option<String>,
+    ) -> Self {
+        Self {
+            name: "tls".into(),
+            server_name,
+            cert_path,
+            key_path,
+            ca_path,
+        }
+    }
+
+    /// Connect to the target address with TLS.
+    ///
+    /// # Errors
+    /// Returns error if connection or TLS handshake fails.
+    pub async fn connect(&self, addr: &str) -> Result<Box<dyn AsyncStream>> {
+        let tcp_stream = TcpStream::connect(addr).await?;
+        
+        let config = super::tls::new_client_tls_config(
+            self.cert_path.as_deref(),
+            self.key_path.as_deref(),
+            self.ca_path.as_deref(),
+            &self.server_name,
+        ).map_err(|e| anyhow::anyhow!(e))?;
+
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let domain = rustls::pki_types::ServerName::try_from(self.server_name.as_str())
+            .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
+        
+        let tls_stream = connector.connect(domain.to_owned(), tcp_stream).await?;
+        Ok(Box::new(tls_stream))
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Connector factory for creating connectors based on protocol.
+pub struct ConnectorFactory;
+
+impl ConnectorFactory {
+    /// Create a connector for the given protocol.
+    ///
+    /// # Errors
+    /// Returns error if protocol is not supported.
+    pub fn create(protocol: &str) -> Result<Connector> {
+        match protocol {
+            "tcp" => Ok(Connector::Tcp(TcpConnector::new())),
+            "tls" | "https" => {
+                Ok(Connector::Tls(TlsConnector::new(
+                    "localhost".into(),
+                    None,
+                    None,
+                    None,
+                )))
+            }
+            _ => Err(anyhow::anyhow!("unsupported protocol: {protocol}")),
+        }
+    }
+
+    #[must_use]
+    pub fn create_tls(
+        server_name: String,
+        cert_path: Option<String>,
+        key_path: Option<String>,
+        ca_path: Option<String>,
+    ) -> Connector {
+        Connector::Tls(TlsConnector::new(server_name, cert_path, key_path, ca_path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tcp_connector_name() {
+        let connector = TcpConnector::new();
+        assert_eq!(connector.name(), "tcp");
+    }
+
+    #[test]
+    fn test_connector_factory_tcp() {
+        let connector = ConnectorFactory::create("tcp").unwrap();
+        assert_eq!(connector.name(), "tcp");
+    }
+
+    #[test]
+    fn test_connector_factory_tls() {
+        let connector = ConnectorFactory::create("tls").unwrap();
+        assert_eq!(connector.name(), "tls");
+    }
+
+    #[test]
+    fn test_connector_factory_unsupported() {
+        assert!(ConnectorFactory::create("quic").is_err());
+    }
+}

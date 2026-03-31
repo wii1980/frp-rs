@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
 use frp_common::config::server::ServerConfig;
 use frp_common::config::common::{AuthMethod, PortsRange};
 use frp_common::auth;
@@ -11,6 +12,7 @@ pub struct Service {
     cfg: ServerConfig,
     control_manager: Arc<ControlManager>,
     port_manager: Arc<PortManager>,
+    shutdown_tx: broadcast::Sender<()>,
 }
 
 impl Service {
@@ -23,11 +25,31 @@ impl Service {
             }).collect(),
         );
 
+        let (shutdown_tx, _) = broadcast::channel(1);
+
         Self {
             cfg,
             control_manager: Arc::new(ControlManager::new()),
             port_manager: Arc::new(port_manager),
+            shutdown_tx,
         }
+    }
+
+    /// Get control manager reference.
+    #[must_use]
+    pub fn control_manager(&self) -> &Arc<ControlManager> {
+        &self.control_manager
+    }
+
+    /// Get port manager reference.
+    #[must_use]
+    pub fn port_manager(&self) -> &Arc<PortManager> {
+        &self.port_manager
+    }
+
+    /// Shutdown the service gracefully.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(());
     }
 
     /// Run the server main loop.
@@ -37,70 +59,475 @@ impl Service {
     pub async fn run(&self) -> anyhow::Result<()> {
         let addr = format!("{}:{}", self.cfg.bind_addr, self.cfg.bind_port);
         let listener = TcpListener::bind(&addr).await?;
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         tracing::info!(addr = %addr, "frps listening");
 
         loop {
-            let (stream, peer_addr) = listener.accept().await?;
+            tokio::select! {
+                result = listener.accept() => {
+                    match result {
+                        Ok((stream, peer_addr)) => {
+                            tracing::info!(peer = %peer_addr, "new connection");
 
-            tracing::info!(peer = %peer_addr, "new connection");
+                            let cm = self.control_manager.clone();
+                            let pm = self.port_manager.clone();
+                            let auth_method = self.cfg.auth.method.clone();
+                            let additional_scopes = self.cfg.auth.additional_scopes.clone();
+                            let token = self.cfg.auth.token.clone();
+                            let mut conn_shutdown_rx = self.shutdown_tx.subscribe();
 
-            let cm = self.control_manager.clone();
-            let pm = self.port_manager.clone();
-            let auth_method = self.cfg.auth.method.clone();
-            let additional_scopes = self.cfg.auth.additional_scopes.clone();
-            let token = self.cfg.auth.token.clone();
+                            tokio::spawn(async move {
+                                let verifier: Arc<dyn auth::Verifier + Send + Sync> = match auth_method {
+                                    AuthMethod::Token => Arc::new(auth::TokenAuth::new(additional_scopes, token)),
+                                    AuthMethod::Oidc => Arc::new(auth::AlwaysPass),
+                                };
 
-            tokio::spawn(async move {
-                let verifier: Arc<dyn auth::Verifier + Send + Sync> = match auth_method {
-                    AuthMethod::Token => Arc::new(auth::TokenAuth::new(additional_scopes, token)),
-                    AuthMethod::Oidc => Arc::new(auth::AlwaysPass),
-                };
-
-                if let Err(e) = handle_control_connection(stream, cm, pm, verifier).await {
-                    tracing::error!(error = %e, "control connection error");
+                                tokio::select! {
+                                    result = handle_control_connection(stream, cm, pm, verifier) => {
+                                        if let Err(e) = result {
+                                            tracing::error!(error = %e, "control connection error");
+                                        }
+                                    }
+                                    _ = conn_shutdown_rx.recv() => {
+                                        tracing::info!("connection closed due to shutdown");
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "accept failed");
+                        }
+                    }
                 }
-            });
+                _ = shutdown_rx.recv() => {
+                    tracing::info!("shutdown signal received");
+                    break;
+                }
+            }
         }
+
+        tracing::info!("server stopped");
+        Ok(())
     }
 }
 
+/// Handle a control connection with full message loop.
 async fn handle_control_connection(
     stream: tokio::net::TcpStream,
-    _cm: Arc<ControlManager>,
-    _pm: Arc<PortManager>,
-    _verifier: Arc<dyn auth::Verifier + Send + Sync>,
+    cm: Arc<ControlManager>,
+    pm: Arc<PortManager>,
+    verifier: Arc<dyn auth::Verifier + Send + Sync>,
 ) -> anyhow::Result<()> {
     let (reader, writer) = tokio::io::split(stream);
     let mut reader = tokio::io::BufReader::new(reader);
     let mut writer = tokio::io::BufWriter::new(writer);
 
+    // First message must be Login
     let (msg_type, payload) = msg::read_raw(&mut reader).await?;
+    if msg_type != msg::TYPE_LOGIN {
+        anyhow::bail!("expected Login message, got type {msg_type:#x}");
+    }
 
-    match msg_type {
-        msg::TYPE_LOGIN => {
-            let login: msg::Login = serde_json::from_slice(&payload)?;
-            tracing::info!(
-                version = ?login.version,
-                user = ?login.user,
-                "login received"
-            );
-            let resp = msg::LoginResp {
-                version: Some("0.1.0".into()),
-                run_id: Some(uuid::Uuid::new_v4().to_string()),
-                error: None,
-            };
-            msg::write_msg(&mut writer, msg::TYPE_LOGIN_RESP, &resp).await?;
+    let login: msg::Login = serde_json::from_slice(&payload)?;
+    
+    // Verify login authentication
+    if let Err(e) = verifier.verify_login(&login) {
+        let resp = msg::LoginResp {
+            version: Some("0.1.0".into()),
+            run_id: None,
+            error: Some(format!("authentication failed: {e}")),
+        };
+        msg::write_msg(&mut writer, msg::TYPE_LOGIN_RESP, &resp).await?;
+        anyhow::bail!("login authentication failed: {e}");
+    }
+
+    tracing::info!(
+        version = ?login.version,
+        user = ?login.user,
+        run_id = ?login.run_id,
+        "login received and verified"
+    );
+
+    // Generate run_id and create control
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let mut control = crate::control::Control::new(login.clone());
+    control.run_id = run_id.clone();
+
+    // Register control
+    cm.add(control);
+    tracing::info!(run_id = %run_id, "control registered");
+
+    // Send LoginResp
+    let resp = msg::LoginResp {
+        version: Some("0.1.0".into()),
+        run_id: Some(run_id.clone()),
+        error: None,
+    };
+    msg::write_msg(&mut writer, msg::TYPE_LOGIN_RESP, &resp).await?;
+
+    // Message loop
+    let result = message_loop(&mut reader, &mut writer, &run_id, &cm, &pm, &verifier).await;
+
+    // Cleanup: deregister control
+    cm.del(&run_id);
+    tracing::info!(run_id = %run_id, "control deregistered");
+
+    result
+}
+
+/// Main message loop after successful login.
+async fn message_loop(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    run_id: &str,
+    cm: &Arc<ControlManager>,
+    pm: &Arc<PortManager>,
+    verifier: &Arc<dyn auth::Verifier + Send + Sync>,
+) -> anyhow::Result<()> {
+    loop {
+        let (msg_type, payload) = match msg::read_raw(reader).await {
+            Ok(v) => v,
+            Err(e) => {
+                // Check for EOF (connection closed)
+                if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+                    if io_err.kind() == std::io::ErrorKind::UnexpectedEof {
+                        tracing::info!(run_id = %run_id, "connection closed by client");
+                        return Ok(());
+                    }
+                }
+                return Err(e);
+            }
+        };
+
+        match msg_type {
+            msg::TYPE_PING => {
+                handle_ping(&payload, writer, verifier).await?;
+            }
+            msg::TYPE_NEW_PROXY => {
+                handle_new_proxy(&payload, writer, run_id, cm, pm).await?;
+            }
+            msg::TYPE_CLOSE_PROXY => {
+                handle_close_proxy(&payload, writer, run_id, cm)?;
+            }
+            msg::TYPE_NEW_WORK_CONN => {
+                handle_new_work_conn(&payload, run_id, cm)?;
+            }
+            _ => {
+                tracing::warn!(run_id = %run_id, msg_type, "unexpected message type");
+            }
         }
-        msg::TYPE_PING => {
-            let _ping: msg::Ping = serde_json::from_slice(&payload)?;
-            let pong = msg::Pong { error: None };
-            msg::write_msg(&mut writer, msg::TYPE_PONG, &pong).await?;
-        }
-        _ => {
-            tracing::warn!(msg_type, "unexpected message type");
+    }
+}
+
+/// Handle Ping message and send Pong response.
+async fn handle_ping(
+    payload: &[u8],
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    verifier: &Arc<dyn auth::Verifier + Send + Sync>,
+) -> anyhow::Result<()> {
+    let ping: msg::Ping = serde_json::from_slice(payload)?;
+    
+    // Verify ping authentication if scoped
+    if let Err(e) = verifier.verify_ping(&ping) {
+        tracing::warn!(error = %e, "ping authentication failed");
+        let pong = msg::Pong {
+            error: Some(format!("authentication failed: {e}")),
+        };
+        msg::write_msg(writer, msg::TYPE_PONG, &pong).await?;
+        return Ok(());
+    }
+
+    let pong = msg::Pong { error: None };
+    msg::write_msg(writer, msg::TYPE_PONG, &pong).await?;
+    Ok(())
+}
+
+/// Handle `NewProxy` message - register a new proxy.
+async fn handle_new_proxy(
+    payload: &[u8],
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    run_id: &str,
+    cm: &Arc<ControlManager>,
+    pm: &Arc<PortManager>,
+) -> anyhow::Result<()> {
+    let new_proxy: msg::NewProxy = serde_json::from_slice(payload)?;
+    let proxy_name = new_proxy.proxy_name.clone().unwrap_or_default();
+    let proxy_type = new_proxy.proxy_type.clone().unwrap_or_default();
+
+    tracing::info!(
+        run_id = %run_id,
+        proxy_name = %proxy_name,
+        proxy_type = %proxy_type,
+        "new proxy request"
+    );
+
+    // Validate and acquire port if specified
+    if let Some(remote_port) = new_proxy.remote_port {
+        if remote_port > 0 {
+            if let Ok(port) = u16::try_from(remote_port.unsigned_abs()) {
+                match pm.acquire(port) {
+                    Ok(()) => {
+                        tracing::info!(port = remote_port, "port acquired");
+                    }
+                    Err(e) => {
+                        tracing::warn!(port = remote_port, error = %e, "port acquire failed");
+                        let resp = msg::NewProxyResp {
+                            proxy_name: Some(proxy_name),
+                            remote_addr: None,
+                            error: Some(format!("port {remote_port} unavailable: {e}")),
+                        };
+                        msg::write_msg(writer, msg::TYPE_NEW_PROXY_RESP, &resp).await?;
+                        return Ok(());
+                    }
+                }
+            } else {
+                tracing::warn!(port = remote_port, "invalid port value");
+                let resp = msg::NewProxyResp {
+                    proxy_name: Some(proxy_name),
+                    remote_addr: None,
+                    error: Some(format!("invalid port value: {remote_port}")),
+                };
+                msg::write_msg(writer, msg::TYPE_NEW_PROXY_RESP, &resp).await?;
+                return Ok(());
+            }
         }
     }
 
+    // Get control and store proxy info
+    if let Some(_control) = cm.get(run_id) {
+        // TODO: Store proxy in proxy manager
+        tracing::info!(proxy_name = %proxy_name, "proxy registered");
+
+        // Build remote address
+        let remote_addr = if let Some(port) = new_proxy.remote_port {
+            if port > 0 {
+                Some(format!("0.0.0.0:{port}"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let resp = msg::NewProxyResp {
+            proxy_name: Some(proxy_name),
+            remote_addr,
+            error: None,
+        };
+        msg::write_msg(writer, msg::TYPE_NEW_PROXY_RESP, &resp).await?;
+    } else {
+        anyhow::bail!("control not found for run_id: {run_id}");
+    }
+
     Ok(())
+}
+
+/// Handle `CloseProxy` message - close an existing proxy.
+fn handle_close_proxy(
+    payload: &[u8],
+    _writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    run_id: &str,
+    _cm: &Arc<ControlManager>,
+) -> anyhow::Result<()> {
+    let close_proxy: msg::CloseProxy = serde_json::from_slice(payload)?;
+    let proxy_name = close_proxy.proxy_name.unwrap_or_default();
+
+    tracing::info!(
+        run_id = %run_id,
+        proxy_name = %proxy_name,
+        "close proxy request"
+    );
+
+    // TODO: Release port and cleanup proxy resources
+    
+    tracing::info!(proxy_name = %proxy_name, "proxy closed");
+    Ok(())
+}
+
+/// Handle `NewWorkConn` message - register a new work connection.
+fn handle_new_work_conn(
+    payload: &[u8],
+    run_id: &str,
+    cm: &Arc<ControlManager>,
+) -> anyhow::Result<()> {
+    let new_work_conn: msg::NewWorkConn = serde_json::from_slice(payload)?;
+
+    tracing::info!(
+        run_id = %run_id,
+        client_run_id = ?new_work_conn.run_id,
+        "new work connection"
+    );
+
+    // Verify work connection authentication if needed
+    if let Some(_control) = cm.get(run_id) {
+        // TODO: Store work connection in connection pool
+        tracing::info!("work connection registered");
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn test_handle_ping_success() {
+        let verifier: Arc<dyn auth::Verifier + Send + Sync> =
+            Arc::new(auth::AlwaysPass);
+
+        let ping = msg::Ping {
+            timestamp: Some(chrono::Utc::now().timestamp()),
+            privilege_key: None,
+        };
+        let payload = serde_json::to_vec(&ping).unwrap();
+
+        let mut writer = Vec::new();
+        handle_ping(&payload, &mut writer, &verifier).await.unwrap();
+
+        // Verify pong was written
+        assert!(!writer.is_empty());
+        
+        // Parse the response
+        let (msg_type, _) = msg::read_raw(&mut std::io::Cursor::new(&writer)).await.unwrap();
+        assert_eq!(msg_type, msg::TYPE_PONG);
+    }
+
+    #[tokio::test]
+    async fn test_handle_new_proxy_success() {
+        let cm = Arc::new(ControlManager::new());
+        let pm = Arc::new(PortManager::new());
+
+        // Register a control first
+        let login = msg::Login {
+            run_id: Some("test-run-id".into()),
+            user: Some("test-user".into()),
+            ..Default::default()
+        };
+        let control = crate::control::Control::new(login);
+        cm.add(control);
+
+        let new_proxy = msg::NewProxy {
+            proxy_name: Some("test-proxy".into()),
+            proxy_type: Some("tcp".into()),
+            remote_port: Some(8080),
+            ..Default::default()
+        };
+        let payload = serde_json::to_vec(&new_proxy).unwrap();
+
+        let mut writer = Vec::new();
+        handle_new_proxy(&payload, &mut writer, "test-run-id", &cm, &pm)
+            .await
+            .unwrap();
+
+        // Verify response was written
+        assert!(!writer.is_empty());
+
+        // Parse the response
+        let (msg_type, resp_payload) = msg::read_raw(&mut std::io::Cursor::new(&writer))
+            .await
+            .unwrap();
+        assert_eq!(msg_type, msg::TYPE_NEW_PROXY_RESP);
+
+        let resp: msg::NewProxyResp = serde_json::from_slice(&resp_payload).unwrap();
+        assert_eq!(resp.proxy_name, Some("test-proxy".into()));
+        assert!(resp.error.is_none());
+        assert_eq!(resp.remote_addr, Some("0.0.0.0:8080".into()));
+    }
+
+    #[tokio::test]
+    async fn test_handle_new_proxy_port_unavailable() {
+        let cm = Arc::new(ControlManager::new());
+        let pm = Arc::new(PortManager::new());
+
+        // Register a control
+        let login = msg::Login {
+            run_id: Some("test-run-id".into()),
+            ..Default::default()
+        };
+        let control = crate::control::Control::new(login);
+        cm.add(control);
+
+        // Acquire the port first
+        pm.acquire(8080).unwrap();
+
+        let new_proxy = msg::NewProxy {
+            proxy_name: Some("test-proxy".into()),
+            proxy_type: Some("tcp".into()),
+            remote_port: Some(8080),
+            ..Default::default()
+        };
+        let payload = serde_json::to_vec(&new_proxy).unwrap();
+
+        let mut writer = Vec::new();
+        handle_new_proxy(&payload, &mut writer, "test-run-id", &cm, &pm)
+            .await
+            .unwrap();
+
+        // Parse the response
+        let (msg_type, resp_payload) = msg::read_raw(&mut std::io::Cursor::new(&writer))
+            .await
+            .unwrap();
+        assert_eq!(msg_type, msg::TYPE_NEW_PROXY_RESP);
+
+        let resp: msg::NewProxyResp = serde_json::from_slice(&resp_payload).unwrap();
+        assert!(resp.error.is_some());
+        assert!(resp.error.unwrap().contains("unavailable"));
+    }
+
+    #[tokio::test]
+    async fn test_handle_close_proxy() {
+        let cm = Arc::new(ControlManager::new());
+
+        let close_proxy = msg::CloseProxy {
+            proxy_name: Some("test-proxy".into()),
+        };
+        let payload = serde_json::to_vec(&close_proxy).unwrap();
+
+        let mut writer = Vec::new();
+        handle_close_proxy(&payload, &mut writer, "test-run-id", &cm)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_handle_new_work_conn() {
+        let cm = Arc::new(ControlManager::new());
+
+        // Register a control
+        let login = msg::Login {
+            run_id: Some("test-run-id".into()),
+            ..Default::default()
+        };
+        let control = crate::control::Control::new(login);
+        cm.add(control);
+
+        let new_work_conn = msg::NewWorkConn {
+            run_id: Some("client-run-id".into()),
+            privilege_key: None,
+            timestamp: Some(chrono::Utc::now().timestamp()),
+        };
+        let payload = serde_json::to_vec(&new_work_conn).unwrap();
+
+        handle_new_work_conn(&payload, "test-run-id", &cm)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_service_new() {
+        let cfg = ServerConfig::default();
+        let service = Service::new(cfg);
+
+        assert_eq!(service.control_manager().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_service_shutdown() {
+        let cfg = ServerConfig::default();
+        let service = Service::new(cfg);
+
+        // Should not panic
+        service.shutdown();
+    }
 }

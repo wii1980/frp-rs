@@ -1,3 +1,4 @@
-pub mod service;
 pub mod control;
 pub mod proxy_manager;
+pub mod service;
+pub mod visitor_manager;

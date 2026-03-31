@@ -80,6 +80,9 @@ rustls-pemfile = "2"
 # 压缩
 snap = "1"
 
+# 异步trait
+async-trait = "0.1"
+
 # 内部 crate
 frp-common = { path = "crates/frp-common" }
 frp-server = { path = "crates/frp-server" }

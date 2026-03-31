@@ -1,4 +1,7 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::broadcast;
 
 /// Bidirectional data copy between two streams.
 ///
@@ -29,55 +32,127 @@ where
     }
 }
 
+/// Proxy statistics.
+#[derive(Debug, Default)]
+pub struct ProxyStats {
+    pub active_connections: AtomicU64,
+    pub total_connections: AtomicU64,
+    pub bytes_received: AtomicU64,
+    pub bytes_sent: AtomicU64,
+}
+
 /// TCP proxy that listens on a port and forwards connections.
 pub struct TcpProxy {
     local_ip: String,
     local_port: i32,
     remote_port: i32,
     name: String,
+    stats: Arc<ProxyStats>,
+    shutdown_tx: broadcast::Sender<()>,
 }
 
 impl TcpProxy {
     #[must_use]
     pub fn new(name: String, local_ip: String, local_port: i32, remote_port: i32) -> Self {
-        Self { local_ip, local_port, remote_port, name }
+        let (shutdown_tx, _) = broadcast::channel(1);
+        Self {
+            local_ip,
+            local_port,
+            remote_port,
+            name,
+            stats: Arc::new(ProxyStats::default()),
+            shutdown_tx,
+        }
+    }
+
+    /// Get proxy statistics.
+    #[must_use]
+    pub fn stats(&self) -> &Arc<ProxyStats> {
+        &self.stats
+    }
+
+    /// Get proxy name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Get local address.
+    #[must_use]
+    pub fn local_addr(&self) -> String {
+        format!("{}:{}", self.local_ip, self.local_port)
+    }
+
+    /// Get remote port.
+    #[must_use]
+    pub fn remote_port(&self) -> i32 {
+        self.remote_port
+    }
+
+    /// Shutdown the proxy gracefully.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(());
     }
 
     /// Start listening on the remote port and forwarding to local service.
     ///
     /// # Errors
-    /// Returns error if bind or connection handling fails.
+    /// Returns error if bind fails.
     pub async fn run(&self) -> anyhow::Result<()> {
         let listen_addr = format!("0.0.0.0:{}", self.remote_port);
         let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         tracing::info!(
             proxy = %self.name,
             listen = %listen_addr,
-            target = %format!("{}:{}", self.local_ip, self.local_port),
+            target = self.local_addr(),
             "tcp proxy listening"
         );
 
         loop {
-            let (client_conn, peer_addr) = listener.accept().await?;
-            tracing::info!(proxy = %self.name, peer = %peer_addr, "accepted");
+            tokio::select! {
+                result = listener.accept() => {
+                    match result {
+                        Ok((client_conn, peer_addr)) => {
+                            tracing::info!(proxy = %self.name, peer = %peer_addr, "accepted");
 
-            let target_addr = format!("{}:{}", self.local_ip, self.local_port);
-            let proxy_name = self.name.clone();
+                            let target_addr = self.local_addr();
+                            let proxy_name = self.name.clone();
+                            let stats = self.stats.clone();
 
-            tokio::spawn(async move {
-                match tokio::net::TcpStream::connect(&target_addr).await {
-                    Ok(local_conn) => {
-                        if let Err(e) = join(client_conn, local_conn).await {
-                            tracing::error!(proxy = %proxy_name, error = %e, "join error");
+                            stats.active_connections.fetch_add(1, Ordering::Relaxed);
+                            stats.total_connections.fetch_add(1, Ordering::Relaxed);
+
+                            tokio::spawn(async move {
+                                let result = tokio::net::TcpStream::connect(&target_addr).await;
+                                match result {
+                                    Ok(local_conn) => {
+                                        if let Err(e) = join(client_conn, local_conn).await {
+                                            tracing::error!(proxy = %proxy_name, error = %e, "join error");
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::error!(proxy = %proxy_name, target = %target_addr, error = %e, "connect failed");
+                                    }
+                                }
+                                stats.active_connections.fetch_sub(1, Ordering::Relaxed);
+                            });
+                        }
+                        Err(e) => {
+                            tracing::error!(proxy = %self.name, error = %e, "accept failed");
                         }
                     }
-                    Err(e) => {
-                        tracing::error!(proxy = %proxy_name, target = %target_addr, error = %e, "connect failed");
-                    }
                 }
-            });
+                _ = shutdown_rx.recv() => {
+                    tracing::info!(proxy = %self.name, "shutdown signal received");
+                    break;
+                }
+            }
         }
+
+        tracing::info!(proxy = %self.name, "tcp proxy stopped");
+        Ok(())
     }
 }
 
