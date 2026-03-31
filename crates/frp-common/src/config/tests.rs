@@ -203,3 +203,77 @@ allow_ports = [
         _ => panic!("expected Single"),
     }
 }
+
+#[test]
+fn test_env_var_substitution() {
+    // SAFETY: Test-only env var manipulation with unique names
+    unsafe {
+        std::env::set_var("FRP_TEST_SERVER_ADDR", "10.0.0.1");
+        std::env::set_var("FRP_TEST_PORT", "9000");
+    }
+
+    let toml = r#"
+server_addr = "{{ .Envs.FRP_TEST_SERVER_ADDR }}"
+server_port = {{ .Envs.FRP_TEST_PORT }}
+auth.token = "static_token"
+"#;
+    let rendered = load::render_env_vars(toml);
+    let cfg: client::ClientConfig = load::load_toml(&rendered).expect("parse env config");
+    assert_eq!(cfg.common.server_addr, "10.0.0.1");
+    assert_eq!(cfg.common.server_port, 9000);
+    assert_eq!(cfg.common.auth.token, "static_token");
+
+    // SAFETY: Cleaning up test-only env vars
+    unsafe {
+        std::env::remove_var("FRP_TEST_SERVER_ADDR");
+        std::env::remove_var("FRP_TEST_PORT");
+    }
+}
+
+#[test]
+fn test_env_var_missing_var_replaced_with_empty() {
+    // SAFETY: Test-only env var cleanup
+    unsafe {
+        std::env::remove_var("FRP_NONEXISTENT_VAR");
+    }
+
+    let toml = r#"
+server_addr = "{{ .Envs.FRP_NONEXISTENT_VAR }}"
+server_port = 7000
+"#;
+    let rendered = load::render_env_vars(toml);
+    assert!(rendered.contains("server_addr = \"\""));
+}
+
+#[test]
+fn test_env_var_multiple_vars() {
+    // SAFETY: Test-only env var manipulation
+    unsafe {
+        std::env::set_var("FRP_HOST", "example.com");
+        std::env::set_var("FRP_PORT", "8080");
+    }
+
+    let content = "host={{ .Envs.FRP_HOST }}:{{ .Envs.FRP_PORT }}";
+    let rendered = load::render_env_vars(content);
+    assert_eq!(rendered, "host=example.com:8080");
+
+    // SAFETY: Cleaning up test-only env vars
+    unsafe {
+        std::env::remove_var("FRP_HOST");
+        std::env::remove_var("FRP_PORT");
+    }
+}
+
+#[test]
+fn test_env_var_no_templates() {
+    let content = "server_addr = \"127.0.0.1\"";
+    let rendered = load::render_env_vars(content);
+    assert_eq!(rendered, content);
+}
+
+#[test]
+fn test_env_var_partial_template() {
+    let content = "key = \"{{ .Envs.FOO\"; other = \"value\"";
+    let rendered = load::render_env_vars(content);
+    assert_eq!(rendered, content);
+}

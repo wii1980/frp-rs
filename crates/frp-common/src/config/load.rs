@@ -8,6 +8,61 @@ pub enum ConfigFormat {
     Json,
 }
 
+/// Render environment variable templates in config content.
+///
+/// Supports Go-style template syntax: `{{ .Envs.VAR_NAME }}`
+///
+/// # Examples
+/// ```ignore
+/// let content = r#"server_addr = "{{ .Envs.FRP_SERVER_ADDR }}""#;
+/// std::env::set_var("FRP_SERVER_ADDR", "1.2.3.4");
+/// let rendered = render_env_vars(content);
+/// assert_eq!(rendered, r#"server_addr = "1.2.3.4""#);
+/// ```
+#[must_use]
+pub fn render_env_vars(content: &str) -> String {
+    let mut result = content.to_string();
+
+    // Find all {{ .Envs.XXX }} patterns
+    loop {
+        let start = match result.find("{{ .Envs.") {
+            Some(pos) => pos,
+            None => break,
+        };
+
+        let end = match result[start..].find("}}") {
+            Some(offset) => start + offset + 2,
+            None => break, // Unclosed template, stop
+        };
+
+        // Extract variable name: {{ .Enfs.VAR_NAME }}
+        let template = &result[start..end];
+        let var_name = template
+            .strip_prefix("{{ .Envs.")
+            .and_then(|s| s.strip_suffix("}}"))
+            .map(|s| s.trim().to_string());
+
+        if let Some(name) = var_name {
+            let value = std::env::var(&name).unwrap_or_default();
+            result.replace_range(start..end, &value);
+        } else {
+            // Invalid template, skip this one
+            break;
+        }
+    }
+
+    result
+}
+
+/// Render environment variables and then parse config.
+///
+/// # Errors
+/// Returns error string if rendering or parsing fails.
+pub fn load_config_with_env<T: DeserializeOwned>(s: &str, fmt: ConfigFormat) -> Result<T, String> {
+    let rendered = render_env_vars(s);
+    load_config(&rendered, fmt)
+}
+
 impl ConfigFormat {
     #[must_use]
     pub fn detect_from_path(path: &str) -> Option<Self> {
@@ -59,6 +114,8 @@ pub fn load_config<T: DeserializeOwned>(s: &str, fmt: ConfigFormat) -> Result<T,
 
 /// Load config from file, detecting format from extension.
 ///
+/// Supports environment variable templates: `{{ .Envs.VAR_NAME }}`
+///
 /// # Errors
 /// Returns error string if file read or parsing fails.
 pub fn load_config_from_file<T: DeserializeOwned>(path: &str) -> Result<T, String> {
@@ -66,7 +123,7 @@ pub fn load_config_from_file<T: DeserializeOwned>(path: &str) -> Result<T, Strin
         .ok_or_else(|| format!("unknown config format: {path}"))?;
     let content =
         std::fs::read_to_string(path).map_err(|e| format!("failed to read {path}: {e}"))?;
-    load_config(&content, fmt)
+    load_config_with_env(&content, fmt)
 }
 
 /// Load server config from file and apply defaults.
