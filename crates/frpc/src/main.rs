@@ -18,7 +18,22 @@ enum Commands {
 }
 
 fn main() {
-    let _cli = Cli::parse();
+    let cli = Cli::parse();
     tracing_subscriber::fmt::init();
-    tracing::info!("frpc starting...");
+
+    let config_path = cli.config_file.unwrap_or_else(|| "frpc.toml".into());
+
+    match frp_common::config::load::load_client_config(&config_path) {
+        Ok(cfg) => {
+            if matches!(cli.command, Some(Commands::Verify)) {
+                tracing::info!("config {config_path} is valid");
+                return;
+            }
+            tracing::info!(server = %cfg.common.server_addr, port = cfg.common.server_port, proxies = cfg.proxies.len(), "frpc starting...");
+        }
+        Err(e) => {
+            tracing::error!("failed to load config: {e}");
+            std::process::exit(1);
+        }
+    }
 }
