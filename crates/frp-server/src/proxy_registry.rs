@@ -1,12 +1,12 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use dashmap::DashMap;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast;
 use tokio::net::TcpListener;
-use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::proxy::{join, ProxyStats};
+use crate::vhost;
 
 /// Proxy runtime status.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -49,6 +49,7 @@ impl ProxyRuntime {
 #[derive(Default)]
 pub struct ProxyRegistry {
     proxies: DashMap<String, ProxyRuntime>,
+    http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
 }
 
 #[allow(clippy::unused_async)]
@@ -57,6 +58,7 @@ impl ProxyRegistry {
     pub fn new() -> Self {
         Self {
             proxies: DashMap::new(),
+            http_routes: Arc::new(tokio::sync::RwLock::new(vhost::VhostRouter::new())),
         }
     }
 
@@ -168,6 +170,7 @@ impl ProxyRegistry {
     /// # Errors
     /// Returns error if proxy already exists or port binding fails.
     #[allow(clippy::missing_errors_doc)]
+    #[allow(unused_mut)]
     pub async fn register_http_proxy(
         &self,
         name: String,
@@ -182,6 +185,11 @@ impl ProxyRegistry {
         // Check if proxy already exists
         if self.proxies.contains_key(&proxy_name) {
             anyhow::bail!("proxy {proxy_name} already exists");
+        }
+
+        {
+            let mut routes = self.http_routes.write().await;
+            routes.add_exact(&proxy_name, local_ip.clone(), local_port);
         }
 
         let (shutdown_tx, _) = broadcast::channel(1);
@@ -206,9 +214,10 @@ impl ProxyRegistry {
         let listen_addr = format!("0.0.0.0:{vhost_port}");
         let proxy_name_for_spawn = proxy_name_for_log.clone();
         let proxy_name_for_error = proxy_name_for_log.clone();
+        let http_routes = self.http_routes.clone();
 
         tokio::spawn(async move {
-            if let Err(e) = run_http_proxy(proxy_name_for_spawn, listen_addr, local_addr, shutdown_tx, stats).await {
+            if let Err(e) = run_http_proxy(proxy_name_for_spawn, listen_addr, local_addr, http_routes, shutdown_tx, stats).await {
                 tracing::error!(proxy = %proxy_name_for_error, error = %e, "http proxy error");
             }
         });
@@ -274,6 +283,12 @@ impl ProxyRegistry {
     #[must_use]
     pub fn get_stats(&self, name: &str) -> Option<Arc<ProxyStats>> {
         self.proxies.get(name).map(|r| r.value().stats.clone())
+    }
+
+    /// Get HTTP routes for vhost routing.
+    #[must_use]
+    pub fn get_http_routes(&self) -> Arc<tokio::sync::RwLock<vhost::VhostRouter>> {
+        self.http_routes.clone()
     }
 }
 
@@ -415,6 +430,7 @@ async fn run_http_proxy(
     name: String,
     listen_addr: String,
     local_addr: String,
+    http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
     shutdown_tx: broadcast::Sender<()>,
     stats: Arc<ProxyStats>,
 ) -> anyhow::Result<()> {
@@ -438,14 +454,13 @@ async fn run_http_proxy(
                         stats.active_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         stats.total_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-                        let target_addr = local_addr.clone();
+                        let http_routes = http_routes.clone();
                         let proxy_name = name.clone();
                         let stats = stats.clone();
 
                         tokio::spawn(async move {
-                            // Simple HTTP CONNECT proxy implementation
-                            if let Err(e) = handle_http_connect(client_conn, &target_addr).await {
-                                tracing::error!(proxy = %proxy_name, error = %e, "http proxy error");
+                            if let Err(e) = handle_vhost_http_connection(client_conn, http_routes).await {
+                                tracing::error!(proxy = %proxy_name, error = %e, "vhost http proxy error");
                             }
                             stats.active_connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         });
@@ -466,104 +481,42 @@ async fn run_http_proxy(
     Ok(())
 }
 
-/// Handle HTTP CONNECT request.
-async fn handle_http_connect<S>(
-    client_conn: S,
-    target_addr: &str,
+/// Handle vhost HTTP connection - extract Host header and route to appropriate proxy.
+async fn handle_vhost_http_connection<S>(
+    mut client_conn: S,
+    http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // For HTTP proxy, we use CONNECT method to establish tunnel
-    // First, dial the local service
-    let local_conn = tokio::net::TcpStream::connect(target_addr).await?;
-    
-    // Then join the client and local connections
+    // Extract Host header from HTTP request
+    let (host, buffer) = vhost::extract_host_from_http_header(&mut client_conn).await?;
+
+    tracing::debug!(host = %host, "extracted host from HTTP request");
+
+    // Route to local address
+    let local_addr = {
+        let routes = http_routes.read().await;
+        if let Some((local_ip, local_port)) = routes.route(&host) {
+            format!("{local_ip}:{local_port}")
+        } else {
+            tracing::warn!(host = %host, "no route found for host");
+            return Ok(());
+        }
+    };
+
+    tracing::debug!(host = %host, local_addr = %local_addr, "routing to local service");
+
+    // Connect to local service
+    let mut local_conn = tokio::net::TcpStream::connect(&local_addr).await?;
+
+    // Send the buffered data first (the HTTP request we already read)
+    local_conn.write_all(&buffer).await?;
+
+    // Then join both directions
     join(client_conn, local_conn).await?;
+
     Ok(())
-}
-
-/// Virtual host router for domain-based HTTP routing.
-///
-/// Supports exact domain matching, wildcard matching (e.g., *.example.com),
-/// and default route for unmatched requests.
-#[derive(Debug, Default)]
-pub struct VhostRouter {
-    /// Exact domain -> (`local_ip`, `local_port`)
-    exact_routes: HashMap<String, (String, i32)>,
-    /// Wildcard suffix -> (`local_ip`, `local_port`)
-    wildcard_routes: HashMap<String, (String, i32)>,
-    /// Default route
-    default_route: Option<(String, i32)>,
-}
-
-impl VhostRouter {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            exact_routes: HashMap::new(),
-            wildcard_routes: HashMap::new(),
-            default_route: None,
-        }
-    }
-
-    pub fn add_exact(&mut self, domain: &str, local_ip: String, local_port: i32) {
-        self.exact_routes.insert(domain.to_string(), (local_ip, local_port));
-    }
-
-    pub fn add_wildcard(&mut self, suffix: &str, local_ip: String, local_port: i32) {
-        self.wildcard_routes.insert(suffix.to_string(), (local_ip, local_port));
-    }
-
-    pub fn set_default(&mut self, local_ip: String, local_port: i32) {
-        self.default_route = Some((local_ip, local_port));
-    }
-
-    pub fn remove_exact(&mut self, domain: &str) {
-        self.exact_routes.remove(domain);
-    }
-
-    pub fn remove_wildcard(&mut self, suffix: &str) {
-        self.wildcard_routes.remove(suffix);
-    }
-
-    pub fn clear_default(&mut self) {
-        self.default_route = None;
-    }
-
-    #[must_use]
-    pub fn route(&self, host: &str) -> Option<(String, i32)> {
-        if let Some(route) = self.exact_routes.get(host) {
-            return Some(route.clone());
-        }
-
-        for (suffix, route) in &self.wildcard_routes {
-            if host.ends_with(&format!(".{suffix}")) || host == suffix {
-                return Some(route.clone());
-            }
-        }
-
-        self.default_route.clone()
-    }
-
-    #[must_use]
-    pub fn routes(&self) -> Vec<(String, Option<(String, i32)>)> {
-        let mut result = Vec::new();
-        
-        for (domain, route) in &self.exact_routes {
-            result.push((domain.clone(), Some(route.clone())));
-        }
-        
-        for (suffix, route) in &self.wildcard_routes {
-            result.push((format!("*.{suffix}"), Some(route.clone())));
-        }
-        
-        if let Some(route) = &self.default_route {
-            result.push(("default".to_string(), Some(route.clone())));
-        }
-        
-        result
-    }
 }
 
 #[cfg(test)]
@@ -597,7 +550,7 @@ mod tests {
 
     #[test]
     fn test_vhost_router_exact_match() {
-        let mut router = VhostRouter::new();
+        let mut router = vhost::VhostRouter::new();
         router.add_exact("example.com", "192.168.1.1".to_string(), 8080);
 
         assert_eq!(router.route("example.com"), Some(("192.168.1.1".to_string(), 8080)));
@@ -606,7 +559,7 @@ mod tests {
 
     #[test]
     fn test_vhost_router_wildcard_match() {
-        let mut router = VhostRouter::new();
+        let mut router = vhost::VhostRouter::new();
         router.add_wildcard("example.com", "192.168.1.1".to_string(), 8080);
 
         assert_eq!(router.route("sub.example.com"), Some(("192.168.1.1".to_string(), 8080)));
@@ -616,7 +569,7 @@ mod tests {
 
     #[test]
     fn test_vhost_router_default_route() {
-        let mut router = VhostRouter::new();
+        let mut router = vhost::VhostRouter::new();
         router.set_default("192.168.1.1".to_string(), 8080);
 
         assert_eq!(router.route("any.com"), Some(("192.168.1.1".to_string(), 8080)));
@@ -624,7 +577,7 @@ mod tests {
 
     #[test]
     fn test_vhost_router_priority() {
-        let mut router = VhostRouter::new();
+        let mut router = vhost::VhostRouter::new();
         router.add_exact("example.com", "10.0.0.1".to_string(), 9000);
         router.add_wildcard("example.com", "10.0.0.2".to_string(), 9001);
         router.set_default("10.0.0.3".to_string(), 9002);

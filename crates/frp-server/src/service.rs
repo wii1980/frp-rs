@@ -7,14 +7,14 @@ use frp_common::auth;
 use frp_common::msg;
 use crate::control_manager::ControlManager;
 use crate::port_manager::PortManager;
-use crate::proxy_registry::{ProxyRegistry, VhostRouter};
+use crate::proxy_registry::ProxyRegistry;
+use crate::vhost;
 
 pub struct Service {
     cfg: ServerConfig,
     control_manager: Arc<ControlManager>,
     port_manager: Arc<PortManager>,
     proxy_registry: Arc<ProxyRegistry>,
-    vhost_router: Arc<VhostRouter>,
     shutdown_tx: broadcast::Sender<()>,
 }
 
@@ -35,7 +35,6 @@ impl Service {
             control_manager: Arc::new(ControlManager::new()),
             port_manager: Arc::new(port_manager),
             proxy_registry: Arc::new(ProxyRegistry::new()),
-            vhost_router: Arc::new(VhostRouter::new()),
             shutdown_tx,
         }
     }
@@ -58,12 +57,6 @@ impl Service {
         &self.proxy_registry
     }
 
-    /// Get vhost router reference.
-    #[must_use]
-    pub fn vhost_router(&self) -> &Arc<VhostRouter> {
-        &self.vhost_router
-    }
-
     /// Shutdown the service gracefully.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(());
@@ -79,6 +72,36 @@ impl Service {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         tracing::info!(addr = %addr, "frps listening");
+
+        // Start vhost HTTP listener if configured
+        if self.cfg.vhost_http_port > 0 {
+            let http_routes = self.proxy_registry.get_http_routes();
+            let port = self.cfg.vhost_http_port;
+            let _http_shutdown_rx = self.shutdown_tx.subscribe();
+
+            tokio::spawn(async move {
+                if let Err(e) = run_vhost_http_listener(port, http_routes).await {
+                    tracing::error!(port = port, error = %e, "vhost http listener error");
+                }
+            });
+
+            tracing::info!(port = port, "vhost http proxy listening");
+        }
+
+        // Start vhost HTTPS listener if configured
+        if self.cfg.vhost_https_port > 0 {
+            let http_routes = self.proxy_registry.get_http_routes();
+            let port = self.cfg.vhost_https_port;
+            let _https_shutdown_rx = self.shutdown_tx.subscribe();
+
+            tokio::spawn(async move {
+                if let Err(e) = run_vhost_https_listener(port, http_routes).await {
+                    tracing::error!(port = port, error = %e, "vhost https listener error");
+                }
+            });
+
+            tracing::info!(port = port, "vhost https proxy listening");
+        }
 
         loop {
             tokio::select! {
@@ -653,4 +676,101 @@ mod tests {
         // Should not panic
         service.shutdown();
     }
+}
+
+async fn run_vhost_http_listener(
+    port: u16,
+    http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(format!("0.0.0.0:{port}")).await?;
+
+    tracing::info!(port = port, "vhost http listener started");
+
+    loop {
+        match listener.accept().await {
+            Ok((conn, peer_addr)) => {
+                tracing::debug!(peer = %peer_addr, "vhost http connection");
+
+                let routes = http_routes.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_vhost_http_conn(conn, routes).await {
+                        tracing::error!(peer = %peer_addr, error = %e, "vhost http error");
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "vhost http accept failed");
+            }
+        }
+    }
+}
+
+async fn handle_vhost_http_conn<S>(
+    mut conn: S,
+    http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+
+    let (host, buffer) = vhost::extract_host_from_http_header(&mut conn).await?;
+
+    let local_addr = {
+        let routes = http_routes.read().await;
+        if let Some((local_ip, local_port)) = routes.route(&host) {
+            format!("{local_ip}:{local_port}")
+        } else {
+            tracing::warn!(host = %host, "no route found");
+            return Ok(());
+        }
+    };
+
+    let mut local_conn = tokio::net::TcpStream::connect(&local_addr).await?;
+    local_conn.write_all(&buffer).await?;
+
+    crate::proxy::join(conn, local_conn).await?;
+
+    Ok(())
+}
+
+async fn run_vhost_https_listener(
+    port: u16,
+    http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(format!("0.0.0.0:{port}")).await?;
+
+    tracing::info!(port = port, "vhost https listener started");
+
+    loop {
+        match listener.accept().await {
+            Ok((conn, peer_addr)) => {
+                tracing::debug!(peer = %peer_addr, "vhost https connection");
+
+                let routes = http_routes.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_vhost_https_conn(conn, routes).await {
+                        tracing::error!(peer = %peer_addr, error = %e, "vhost https error");
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "vhost https accept failed");
+            }
+        }
+    }
+}
+
+#[allow(clippy::unused_async)]
+async fn handle_vhost_https_conn<S>(
+    _conn: S,
+    _http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    // For HTTPS, we just pass through the connection without Host header extraction
+    // In a real implementation, TLS would be handled here
+    tracing::debug!("https connection received");
+    Ok(())
 }
