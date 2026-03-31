@@ -163,9 +163,133 @@ mod tests {
     #[test]
     fn test_tcp_proxy_new() {
         let proxy = TcpProxy::new("ssh".into(), "127.0.0.1".into(), 22, 6000);
-        assert_eq!(proxy.name, "ssh");
-        assert_eq!(proxy.local_ip, "127.0.0.1");
-        assert_eq!(proxy.local_port, 22);
-        assert_eq!(proxy.remote_port, 6000);
+        assert_eq!(proxy.name(), "ssh");
+        assert_eq!(proxy.local_addr(), "127.0.0.1:22");
+        assert_eq!(proxy.remote_port(), 6000);
+    }
+
+    #[test]
+    fn test_udp_proxy_new() {
+        let proxy = UdpProxy::new("dns".into(), "8.8.8.8".into(), 53, 6053);
+        assert_eq!(proxy.name(), "dns");
+        assert_eq!(proxy.local_addr(), "8.8.8.8:53");
+        assert_eq!(proxy.remote_port(), 6053);
+    }
+}
+
+/// UDP proxy that listens on a port and forwards packets.
+pub struct UdpProxy {
+    local_ip: String,
+    local_port: i32,
+    remote_port: i32,
+    name: String,
+    stats: Arc<ProxyStats>,
+    shutdown_tx: broadcast::Sender<()>,
+}
+
+impl UdpProxy {
+    #[must_use]
+    pub fn new(name: String, local_ip: String, local_port: i32, remote_port: i32) -> Self {
+        let (shutdown_tx, _) = broadcast::channel(1);
+        Self {
+            local_ip,
+            local_port,
+            remote_port,
+            name,
+            stats: Arc::new(ProxyStats::default()),
+            shutdown_tx,
+        }
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> &Arc<ProxyStats> {
+        &self.stats
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn local_addr(&self) -> String {
+        format!("{}:{}", self.local_ip, self.local_port)
+    }
+
+    #[must_use]
+    pub fn remote_port(&self) -> i32 {
+        self.remote_port
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(());
+    }
+
+    /// Start listening on the remote port and forwarding UDP packets.
+    ///
+    /// # Errors
+    /// Returns error if bind fails.
+    pub async fn run(&self) -> anyhow::Result<()> {
+        let listen_addr = format!("0.0.0.0:{}", self.remote_port);
+        let socket = tokio::net::UdpSocket::bind(&listen_addr).await?;
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+
+        tracing::info!(
+            proxy = %self.name,
+            listen = %listen_addr,
+            target = self.local_addr(),
+            "udp proxy listening"
+        );
+
+        let local_addr = self.local_addr();
+        let local_socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+        local_socket.connect(&local_addr).await?;
+
+        let mut client_buf = vec![0u8; 65535];
+        let mut local_buf = vec![0u8; 65535];
+        let mut client_addr: Option<std::net::SocketAddr> = None;
+
+        loop {
+            tokio::select! {
+                result = socket.recv_from(&mut client_buf) => {
+                    match result {
+                        Ok((len, peer_addr)) => {
+                            client_addr = Some(peer_addr);
+                            self.stats.bytes_received.fetch_add(len as u64, Ordering::Relaxed);
+
+                            if let Err(e) = local_socket.send(&client_buf[..len]).await {
+                                tracing::error!(proxy = %self.name, error = %e, "send to local failed");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(proxy = %self.name, error = %e, "recv failed");
+                        }
+                    }
+                }
+                result = local_socket.recv(&mut local_buf) => {
+                    match result {
+                        Ok(len) => {
+                            self.stats.bytes_sent.fetch_add(len as u64, Ordering::Relaxed);
+
+                            if let Some(addr) = client_addr {
+                                if let Err(e) = socket.send_to(&local_buf[..len], addr).await {
+                                    tracing::error!(proxy = %self.name, error = %e, "send to client failed");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(proxy = %self.name, error = %e, "recv from local failed");
+                        }
+                    }
+                }
+                _ = shutdown_rx.recv() => {
+                    tracing::info!(proxy = %self.name, "shutdown signal received");
+                    break;
+                }
+            }
+        }
+
+        tracing::info!(proxy = %self.name, "udp proxy stopped");
+        Ok(())
     }
 }
