@@ -1,14 +1,14 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::{Json, Router};
+use axum::extract::{Path, State};
 use axum::routing::get;
+use axum::{Json, Router};
 use serde::Serialize;
 use tower_http::cors::CorsLayer;
 
-use crate::proxy_registry::ProxyRegistry;
+use crate::proxy_registry::{ProxyRegistry, ProxyRuntime};
 
-/// Server info response.
 #[derive(Serialize)]
 struct ServerInfo {
     version: String,
@@ -16,11 +16,10 @@ struct ServerInfo {
     proxy_count: usize,
 }
 
-/// Proxy summary for API response.
 #[derive(Serialize)]
 struct ProxySummary {
     name: String,
-    r#type: String,
+    proxy_type: String,
     status: String,
     remote_port: u16,
     local_addr: String,
@@ -28,22 +27,21 @@ struct ProxySummary {
     total_connections: u64,
 }
 
-/// Create the dashboard API router.
+#[derive(Clone)]
+struct AppState {
+    registry: Arc<ProxyRegistry>,
+    bind_port: u16,
+}
+
 pub fn create_router(registry: Arc<ProxyRegistry>, bind_port: u16) -> Router {
     let state = AppState { registry, bind_port };
-
     Router::new()
         .route("/api/serverinfo", get(server_info))
-        .route("/api/proxy/tcp", get(list_tcp_proxies))
-        .route("/api/proxy/udp", get(list_udp_proxies))
-        .route("/api/proxy/http", get(list_http_proxies))
-        .route("/api/proxy/visitor", get(list_visitors))
+        .route("/api/proxy/{proxy_type}", get(list_proxies))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
-/// Start the dashboard API server.
-///
 /// # Errors
 /// Returns error if bind fails.
 pub async fn start_dashboard(
@@ -58,13 +56,7 @@ pub async fn start_dashboard(
     Ok(())
 }
 
-#[derive(Clone)]
-struct AppState {
-    registry: Arc<ProxyRegistry>,
-    bind_port: u16,
-}
-
-async fn server_info(state: axum::extract::State<AppState>) -> Json<ServerInfo> {
+async fn server_info(State(state): State<AppState>) -> Json<ServerInfo> {
     Json(ServerInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         bind_port: state.bind_port,
@@ -72,55 +64,26 @@ async fn server_info(state: axum::extract::State<AppState>) -> Json<ServerInfo> 
     })
 }
 
-async fn list_tcp_proxies(
-    state: axum::extract::State<AppState>,
-) -> Json<Vec<ProxySummary>> {
-    let proxies = state.registry.get_proxies_by_type("tcp");
-    Json(proxies.into_iter().map(|(name, info)| ProxySummary {
+#[allow(clippy::cast_sign_loss)]
+#[allow(clippy::cast_possible_truncation)]
+fn to_summary((name, rt): (String, ProxyRuntime)) -> ProxySummary {
+    ProxySummary {
         name,
-        r#type: "tcp".into(),
-        status: format!("{:?}", info.status),
-        remote_port: info.remote_port,
-        local_addr: format!("{}:{}", info.local_ip, info.local_port),
-        active_connections: info.stats.active_connections.load(std::sync::atomic::Ordering::Relaxed),
-        total_connections: info.stats.total_connections.load(std::sync::atomic::Ordering::Relaxed),
-    }).collect())
+        proxy_type: rt.proxy_type.clone(),
+        status: format!("{:?}", rt.status),
+        remote_port: rt.remote_port as u16,
+        local_addr: format!("{}:{}", rt.local_ip, rt.local_port),
+        active_connections: rt.stats.active_connections.load(std::sync::atomic::Ordering::Relaxed),
+        total_connections: rt.stats.total_connections.load(std::sync::atomic::Ordering::Relaxed),
+    }
 }
 
-async fn list_udp_proxies(
-    state: axum::extract::State<AppState>,
+async fn list_proxies(
+    State(state): State<AppState>,
+    Path(proxy_type): Path<String>,
 ) -> Json<Vec<ProxySummary>> {
-    let proxies = state.registry.get_proxies_by_type("udp");
-    Json(proxies.into_iter().map(|(name, info)| ProxySummary {
-        name,
-        r#type: "udp".into(),
-        status: format!("{:?}", info.status),
-        remote_port: info.remote_port,
-        local_addr: format!("{}:{}", info.local_ip, info.local_port),
-        active_connections: info.stats.active_connections.load(std::sync::atomic::Ordering::Relaxed),
-        total_connections: info.stats.total_connections.load(std::sync::atomic::Ordering::Relaxed),
-    }).collect())
-}
-
-async fn list_http_proxies(
-    state: axum::extract::State<AppState>,
-) -> Json<Vec<ProxySummary>> {
-    let proxies = state.registry.get_proxies_by_type("http");
-    Json(proxies.into_iter().map(|(name, info)| ProxySummary {
-        name,
-        r#type: "http".into(),
-        status: format!("{:?}", info.status),
-        remote_port: info.remote_port,
-        local_addr: format!("{}:{}", info.local_ip, info.local_port),
-        active_connections: info.stats.active_connections.load(std::sync::atomic::Ordering::Relaxed),
-        total_connections: info.stats.total_connections.load(std::sync::atomic::Ordering::Relaxed),
-    }).collect())
-}
-
-async fn list_visitors(
-    _state: axum::extract::State<AppState>,
-) -> Json<Vec<()>> {
-    Json(vec![])
+    let proxies = state.registry.get_proxies_by_type(&proxy_type);
+    Json(proxies.into_iter().map(to_summary).collect())
 }
 
 #[cfg(test)]

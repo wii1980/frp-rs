@@ -18,6 +18,9 @@ clap = { workspace = true }
 chrono = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
+axum = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
 
 [lints]
 workspace = true

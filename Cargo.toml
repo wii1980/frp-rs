@@ -91,3 +91,8 @@ async-trait = "0.1"
 frp-common = { path = "crates/frp-common" }
 frp-server = { path = "crates/frp-server" }
 frp-client = { path = "crates/frp-client" }
+
+# Web API
+axum = { version = "0.8", features = ["tokio"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors"] }

@@ -350,6 +350,16 @@ impl ProxyRegistry {
         self.proxies.get(name).map(|r| r.value().stats.clone())
     }
 
+    /// Get all proxies of a specific type.
+    #[must_use]
+    pub fn get_proxies_by_type(&self, proxy_type: &str) -> Vec<(String, ProxyRuntime)> {
+        self.proxies
+            .iter()
+            .filter(|r| r.value().proxy_type == proxy_type)
+            .map(|r| (r.key().clone(), r.value().clone()))
+            .collect()
+    }
+
     /// Get HTTP routes for vhost routing.
     #[must_use]
     pub fn get_http_routes(&self) -> Arc<tokio::sync::RwLock<vhost::VhostRouter>> {
