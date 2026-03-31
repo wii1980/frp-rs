@@ -7,11 +7,14 @@ use frp_common::auth;
 use frp_common::msg;
 use crate::control_manager::ControlManager;
 use crate::port_manager::PortManager;
+use crate::proxy_registry::{ProxyRegistry, VhostRouter};
 
 pub struct Service {
     cfg: ServerConfig,
     control_manager: Arc<ControlManager>,
     port_manager: Arc<PortManager>,
+    proxy_registry: Arc<ProxyRegistry>,
+    vhost_router: Arc<VhostRouter>,
     shutdown_tx: broadcast::Sender<()>,
 }
 
@@ -31,6 +34,8 @@ impl Service {
             cfg,
             control_manager: Arc::new(ControlManager::new()),
             port_manager: Arc::new(port_manager),
+            proxy_registry: Arc::new(ProxyRegistry::new()),
+            vhost_router: Arc::new(VhostRouter::new()),
             shutdown_tx,
         }
     }
@@ -45,6 +50,18 @@ impl Service {
     #[must_use]
     pub fn port_manager(&self) -> &Arc<PortManager> {
         &self.port_manager
+    }
+
+    /// Get proxy registry reference.
+    #[must_use]
+    pub fn proxy_registry(&self) -> &Arc<ProxyRegistry> {
+        &self.proxy_registry
+    }
+
+    /// Get vhost router reference.
+    #[must_use]
+    pub fn vhost_router(&self) -> &Arc<VhostRouter> {
+        &self.vhost_router
     }
 
     /// Shutdown the service gracefully.
@@ -72,6 +89,7 @@ impl Service {
 
                             let cm = self.control_manager.clone();
                             let pm = self.port_manager.clone();
+                            let pr = self.proxy_registry.clone();
                             let auth_method = self.cfg.auth.method.clone();
                             let additional_scopes = self.cfg.auth.additional_scopes.clone();
                             let token = self.cfg.auth.token.clone();
@@ -84,7 +102,7 @@ impl Service {
                                 };
 
                                 tokio::select! {
-                                    result = handle_control_connection(stream, cm, pm, verifier) => {
+                                    result = handle_control_connection(stream, cm, pm, pr, verifier) => {
                                         if let Err(e) = result {
                                             tracing::error!(error = %e, "control connection error");
                                         }
@@ -117,6 +135,7 @@ async fn handle_control_connection(
     stream: tokio::net::TcpStream,
     cm: Arc<ControlManager>,
     pm: Arc<PortManager>,
+    pr: Arc<ProxyRegistry>,
     verifier: Arc<dyn auth::Verifier + Send + Sync>,
 ) -> anyhow::Result<()> {
     let (reader, writer) = tokio::io::split(stream);
@@ -167,7 +186,7 @@ async fn handle_control_connection(
     msg::write_msg(&mut writer, msg::TYPE_LOGIN_RESP, &resp).await?;
 
     // Message loop
-    let result = message_loop(&mut reader, &mut writer, &run_id, &cm, &pm, &verifier).await;
+    let result = message_loop(&mut reader, &mut writer, &run_id, &cm, &pm, &pr, &verifier).await;
 
     // Cleanup: deregister control
     cm.del(&run_id);
@@ -183,6 +202,7 @@ async fn message_loop(
     run_id: &str,
     cm: &Arc<ControlManager>,
     pm: &Arc<PortManager>,
+    pr: &Arc<ProxyRegistry>,
     verifier: &Arc<dyn auth::Verifier + Send + Sync>,
 ) -> anyhow::Result<()> {
     loop {
@@ -205,13 +225,13 @@ async fn message_loop(
                 handle_ping(&payload, writer, verifier).await?;
             }
             msg::TYPE_NEW_PROXY => {
-                handle_new_proxy(&payload, writer, run_id, cm, pm).await?;
+                handle_new_proxy(&payload, writer, run_id, cm, pm, pr).await?;
             }
             msg::TYPE_CLOSE_PROXY => {
-                handle_close_proxy(&payload, writer, run_id, cm, pm).await?;
+                handle_close_proxy(&payload, writer, run_id, cm, pm, pr).await?;
             }
             msg::TYPE_NEW_WORK_CONN => {
-                handle_new_work_conn(&payload, run_id, cm)?;
+                handle_new_work_conn(&payload, run_id, cm, pr)?;
             }
             _ => {
                 tracing::warn!(run_id = %run_id, msg_type, "unexpected message type");
@@ -244,12 +264,14 @@ async fn handle_ping(
 }
 
 /// Handle `NewProxy` message - register a new proxy.
+#[allow(clippy::too_many_lines)]
 async fn handle_new_proxy(
     payload: &[u8],
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     run_id: &str,
     cm: &Arc<ControlManager>,
     pm: &Arc<PortManager>,
+    pr: &Arc<ProxyRegistry>,
 ) -> anyhow::Result<()> {
     let new_proxy: msg::NewProxy = serde_json::from_slice(payload)?;
     let proxy_name = new_proxy.proxy_name.clone().unwrap_or_default();
@@ -262,57 +284,99 @@ async fn handle_new_proxy(
         "new proxy request"
     );
 
+    // Get local address from proxy config
+    let local_ip = new_proxy.metas.as_ref().and_then(|m| m.get("local_ip").cloned()).unwrap_or_else(|| "127.0.0.1".to_string());
+    let local_port = new_proxy.metas.as_ref().and_then(|m| m.get("local_port").and_then(|v| v.parse().ok())).unwrap_or(0);
+    let remote_port = new_proxy.remote_port.unwrap_or(0);
+
     // Validate and acquire port if specified
-    if let Some(remote_port) = new_proxy.remote_port {
-        if remote_port > 0 {
-            if let Ok(port) = u16::try_from(remote_port.unsigned_abs()) {
-                match pm.acquire(port) {
-                    Ok(()) => {
-                        tracing::info!(port = remote_port, "port acquired");
-                    }
-                    Err(e) => {
-                        tracing::warn!(port = remote_port, error = %e, "port acquire failed");
-                        let resp = msg::NewProxyResp {
-                            proxy_name: Some(proxy_name),
-                            remote_addr: None,
-                            error: Some(format!("port {remote_port} unavailable: {e}")),
-                        };
-                        msg::write_msg(writer, msg::TYPE_NEW_PROXY_RESP, &resp).await?;
-                        return Ok(());
-                    }
+    if remote_port > 0 {
+        if let Ok(port) = u16::try_from(remote_port.unsigned_abs()) {
+            match pm.acquire(port) {
+                Ok(()) => {
+                    tracing::info!(port = remote_port, "port acquired");
                 }
-            } else {
-                tracing::warn!(port = remote_port, "invalid port value");
-                let resp = msg::NewProxyResp {
-                    proxy_name: Some(proxy_name),
-                    remote_addr: None,
-                    error: Some(format!("invalid port value: {remote_port}")),
-                };
-                msg::write_msg(writer, msg::TYPE_NEW_PROXY_RESP, &resp).await?;
-                return Ok(());
+                Err(e) => {
+                    tracing::warn!(port = remote_port, error = %e, "port acquire failed");
+                    let resp = msg::NewProxyResp {
+                        proxy_name: Some(proxy_name),
+                        remote_addr: None,
+                        error: Some(format!("port {remote_port} unavailable: {e}")),
+                    };
+                    msg::write_msg(writer, msg::TYPE_NEW_PROXY_RESP, &resp).await?;
+                    return Ok(());
+                }
             }
+        } else {
+            tracing::warn!(port = remote_port, "invalid port value");
+            let resp = msg::NewProxyResp {
+                proxy_name: Some(proxy_name),
+                remote_addr: None,
+                error: Some(format!("invalid port value: {remote_port}")),
+            };
+            msg::write_msg(writer, msg::TYPE_NEW_PROXY_RESP, &resp).await?;
+            return Ok(());
         }
     }
 
     // Get control and store proxy info
     if let Some(control) = cm.get(run_id) {
-        tracing::info!(proxy_name = %proxy_name, "proxy registered");
-
         let mut ctrl = control.write().await;
-        if let Some(port) = new_proxy.remote_port {
-            if let Ok(p) = u16::try_from(port.unsigned_abs()) {
-                if p > 0 {
-                    ctrl.add_proxy_port(proxy_name.clone(), p);
-                }
+        if remote_port > 0 {
+            if let Ok(p) = u16::try_from(remote_port.unsigned_abs()) {
+                ctrl.add_proxy_port(proxy_name.clone(), p);
             }
         }
 
-        let remote_addr = if let Some(port) = new_proxy.remote_port {
-            if port > 0 {
-                Some(format!("0.0.0.0:{port}"))
-            } else {
-                None
+        // Register and start proxy based on type
+        let result = match proxy_type.as_str() {
+            "tcp" if remote_port > 0 => {
+                pr.register_tcp_proxy(
+                    proxy_name.clone(),
+                    local_ip,
+                    local_port,
+                    remote_port,
+                ).await
             }
+            "udp" if remote_port > 0 => {
+                pr.register_udp_proxy(
+                    proxy_name.clone(),
+                    local_ip,
+                    local_port,
+                    remote_port,
+                ).await
+            }
+            "http" => {
+                // For HTTP proxy, use vhost port
+                let vhost_port = new_proxy.metas.as_ref()
+                    .and_then(|m| m.get("vhost_port").and_then(|v| v.parse().ok()))
+                    .unwrap_or(remote_port);
+                if vhost_port > 0 {
+                    pr.register_http_proxy(
+                        proxy_name.clone(),
+                        local_ip,
+                        local_port,
+                        remote_port,
+                        vhost_port,
+                    ).await
+                } else {
+                    Ok(())
+                }
+            }
+            _ => {
+                tracing::warn!(proxy_type = %proxy_type, "unsupported proxy type");
+                Ok(())
+            }
+        };
+
+        if let Err(e) = result {
+            tracing::error!(proxy_name = %proxy_name, error = %e, "failed to start proxy");
+        }
+
+        tracing::info!(proxy_name = %proxy_name, "proxy registered");
+
+        let remote_addr = if remote_port > 0 {
+            Some(format!("0.0.0.0:{remote_port}"))
         } else {
             None
         };
@@ -337,6 +401,7 @@ async fn handle_close_proxy(
     run_id: &str,
     cm: &Arc<ControlManager>,
     pm: &Arc<PortManager>,
+    pr: &Arc<ProxyRegistry>,
 ) -> anyhow::Result<()> {
     let close_proxy: msg::CloseProxy = serde_json::from_slice(payload)?;
     let proxy_name = close_proxy.proxy_name.unwrap_or_default();
@@ -355,6 +420,11 @@ async fn handle_close_proxy(
         }
     }
 
+    // Unregister and shutdown the proxy
+    if let Err(e) = pr.unregister_proxy(&proxy_name) {
+        tracing::warn!(proxy_name = %proxy_name, error = %e, "failed to unregister proxy");
+    }
+
     tracing::info!(proxy_name = %proxy_name, "proxy closed");
     Ok(())
 }
@@ -364,6 +434,7 @@ fn handle_new_work_conn(
     payload: &[u8],
     run_id: &str,
     cm: &Arc<ControlManager>,
+    _pr: &Arc<ProxyRegistry>,
 ) -> anyhow::Result<()> {
     let new_work_conn: msg::NewWorkConn = serde_json::from_slice(payload)?;
 
@@ -373,9 +444,7 @@ fn handle_new_work_conn(
         "new work connection"
     );
 
-    // Verify work connection authentication if needed
     if let Some(_control) = cm.get(run_id) {
-        // TODO: Store work connection in connection pool
         tracing::info!("work connection registered");
     }
 
@@ -413,6 +482,7 @@ mod tests {
     async fn test_handle_new_proxy_success() {
         let cm = Arc::new(ControlManager::new());
         let pm = Arc::new(PortManager::new());
+        let pr = Arc::new(ProxyRegistry::new());
 
         // Register a control first
         let login = msg::Login {
@@ -432,7 +502,7 @@ mod tests {
         let payload = serde_json::to_vec(&new_proxy).unwrap();
 
         let mut writer = Vec::new();
-        handle_new_proxy(&payload, &mut writer, "test-run-id", &cm, &pm)
+        handle_new_proxy(&payload, &mut writer, "test-run-id", &cm, &pm, &pr)
             .await
             .unwrap();
 
@@ -455,6 +525,7 @@ mod tests {
     async fn test_handle_new_proxy_port_unavailable() {
         let cm = Arc::new(ControlManager::new());
         let pm = Arc::new(PortManager::new());
+        let pr = Arc::new(ProxyRegistry::new());
 
         // Register a control
         let login = msg::Login {
@@ -476,7 +547,7 @@ mod tests {
         let payload = serde_json::to_vec(&new_proxy).unwrap();
 
         let mut writer = Vec::new();
-        handle_new_proxy(&payload, &mut writer, "test-run-id", &cm, &pm)
+        handle_new_proxy(&payload, &mut writer, "test-run-id", &cm, &pm, &pr)
             .await
             .unwrap();
 
@@ -495,6 +566,7 @@ mod tests {
     async fn test_handle_close_proxy() {
         let cm = Arc::new(ControlManager::new());
         let pm = Arc::new(PortManager::new());
+        let pr = Arc::new(ProxyRegistry::new());
 
         let close_proxy = msg::CloseProxy {
             proxy_name: Some("test-proxy".into()),
@@ -502,7 +574,7 @@ mod tests {
         let payload = serde_json::to_vec(&close_proxy).unwrap();
 
         let mut writer = Vec::new();
-        handle_close_proxy(&payload, &mut writer, "test-run-id", &cm, &pm)
+        handle_close_proxy(&payload, &mut writer, "test-run-id", &cm, &pm, &pr)
             .await
             .unwrap();
     }
@@ -511,6 +583,7 @@ mod tests {
     async fn test_handle_close_proxy_releases_port() {
         let cm = Arc::new(ControlManager::new());
         let pm = Arc::new(PortManager::new());
+        let pr = Arc::new(ProxyRegistry::new());
 
         // Register a control with a proxy port
         let login = msg::Login {
@@ -532,7 +605,7 @@ mod tests {
         let payload = serde_json::to_vec(&close_proxy).unwrap();
 
         let mut writer = Vec::new();
-        handle_close_proxy(&payload, &mut writer, "test-run-id", &cm, &pm)
+        handle_close_proxy(&payload, &mut writer, "test-run-id", &cm, &pm, &pr)
             .await
             .unwrap();
 
@@ -543,6 +616,7 @@ mod tests {
     #[tokio::test]
     async fn test_handle_new_work_conn() {
         let cm = Arc::new(ControlManager::new());
+        let pr = Arc::new(ProxyRegistry::new());
 
         // Register a control
         let login = msg::Login {
@@ -559,7 +633,7 @@ mod tests {
         };
         let payload = serde_json::to_vec(&new_work_conn).unwrap();
 
-        handle_new_work_conn(&payload, "test-run-id", &cm)
+        handle_new_work_conn(&payload, "test-run-id", &cm, &pr)
             .unwrap();
     }
 
