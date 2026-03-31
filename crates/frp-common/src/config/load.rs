@@ -23,19 +23,12 @@ pub enum ConfigFormat {
 pub fn render_env_vars(content: &str) -> String {
     let mut result = content.to_string();
 
-    // Find all {{ .Envs.XXX }} patterns
-    loop {
-        let start = match result.find("{{ .Envs.") {
-            Some(pos) => pos,
-            None => break,
+    while let Some(start) = result.find("{{ .Envs.") {
+        let Some(offset) = result[start..].find("}}") else {
+            break;
         };
+        let end = start + offset + 2;
 
-        let end = match result[start..].find("}}") {
-            Some(offset) => start + offset + 2,
-            None => break, // Unclosed template, stop
-        };
-
-        // Extract variable name: {{ .Enfs.VAR_NAME }}
         let template = &result[start..end];
         let var_name = template
             .strip_prefix("{{ .Envs.")
@@ -46,7 +39,6 @@ pub fn render_env_vars(content: &str) -> String {
             let value = std::env::var(&name).unwrap_or_default();
             result.replace_range(start..end, &value);
         } else {
-            // Invalid template, skip this one
             break;
         }
     }
@@ -160,7 +152,7 @@ pub fn load_client_config(path: &str) -> Result<super::client::ClientConfig, Str
             let file_path = entry.map_err(|e| format!("glob error: {e}"))?;
             let file_str = file_path
                 .to_str()
-                .ok_or_else(|| format!("invalid file path: {file_path:?}"))?;
+                .ok_or_else(|| format!("invalid file path: {}", file_path.display()))?;
 
             let included: super::client::ClientConfig = load_config_from_file(file_str)?;
             cfg.proxies.extend(included.proxies);
