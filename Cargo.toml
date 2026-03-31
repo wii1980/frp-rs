@@ -80,6 +80,9 @@ rustls-pemfile = "2"
 # 压缩
 snap = "1"
 
+# 文件 glob
+glob = "0.3"
+
 # 异步trait
 async-trait = "0.1"
 

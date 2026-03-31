@@ -138,10 +138,36 @@ pub fn load_server_config(path: &str) -> Result<super::server::ServerConfig, Str
 
 /// Load client config from file and apply defaults.
 ///
+/// Supports environment variable templates and config includes.
+///
 /// # Errors
 /// Returns error string if file read or parsing fails.
 pub fn load_client_config(path: &str) -> Result<super::client::ClientConfig, String> {
     let mut cfg: super::client::ClientConfig = load_config_from_file(path)?;
+
+    let base_dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
+
+    let includes = cfg.common.includes.clone();
+    for pattern in &includes {
+        let full_pattern = base_dir.join(pattern);
+        let pattern_str = full_pattern
+            .to_str()
+            .ok_or_else(|| format!("invalid include pattern: {pattern}"))?;
+
+        for entry in
+            glob::glob(pattern_str).map_err(|e| format!("invalid glob pattern {pattern}: {e}"))?
+        {
+            let file_path = entry.map_err(|e| format!("glob error: {e}"))?;
+            let file_str = file_path
+                .to_str()
+                .ok_or_else(|| format!("invalid file path: {file_path:?}"))?;
+
+            let included: super::client::ClientConfig = load_config_from_file(file_str)?;
+            cfg.proxies.extend(included.proxies);
+            cfg.visitors.extend(included.visitors);
+        }
+    }
+
     cfg.common.complete();
     for p in &mut cfg.visitors {
         p.complete();

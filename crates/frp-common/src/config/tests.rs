@@ -277,3 +277,112 @@ fn test_env_var_partial_template() {
     let rendered = load::render_env_vars(content);
     assert_eq!(rendered, content);
 }
+
+#[test]
+fn test_config_includes() {
+    use std::io::Write;
+
+    let dir = std::env::temp_dir().join("frp_test_includes");
+    let _ = std::fs::create_dir_all(&dir);
+    let confd_dir = dir.join("confd");
+    let _ = std::fs::create_dir_all(&confd_dir);
+
+    let main_toml = dir.join("main.toml");
+    let include_toml = confd_dir.join("proxy.toml");
+
+    let mut f = std::fs::File::create(&main_toml).unwrap();
+    write!(
+        f,
+        r#"
+server_addr = "10.0.0.1"
+server_port = 7000
+includes = ["./confd/*.toml"]
+"#
+    )
+    .unwrap();
+
+    let mut f = std::fs::File::create(&include_toml).unwrap();
+    write!(
+        f,
+        r#"
+[[proxies]]
+name = "web"
+type = "http"
+local_port = 80
+custom_domains = ["www.example.com"]
+"#
+    )
+    .unwrap();
+
+    let cfg = load::load_client_config(main_toml.to_str().unwrap()).unwrap();
+
+    assert_eq!(cfg.common.server_addr, "10.0.0.1");
+    assert_eq!(cfg.proxies.len(), 1);
+    assert_eq!(cfg.proxies[0].name, "web");
+    assert_eq!(cfg.proxies[0].r#type, "http");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_config_includes_multiple_files() {
+    use std::io::Write;
+
+    let dir = std::env::temp_dir().join("frp_test_multi_includes");
+    let _ = std::fs::create_dir_all(&dir);
+    let confd_dir = dir.join("confd");
+    let _ = std::fs::create_dir_all(&confd_dir);
+
+    let main_toml = dir.join("main.toml");
+    let mut f = std::fs::File::create(&main_toml).unwrap();
+    write!(
+        f,
+        r#"
+server_addr = "10.0.0.1"
+server_port = 7000
+includes = ["./confd/*.toml"]
+
+[[proxies]]
+name = "main_ssh"
+type = "tcp"
+local_port = 22
+remote_port = 6000
+"#
+    )
+    .unwrap();
+
+    let mut f = std::fs::File::create(confd_dir.join("web.toml")).unwrap();
+    write!(
+        f,
+        r#"
+[[proxies]]
+name = "web"
+type = "http"
+local_port = 80
+custom_domains = ["www.example.com"]
+"#
+    )
+    .unwrap();
+
+    let mut f = std::fs::File::create(confd_dir.join("api.toml")).unwrap();
+    write!(
+        f,
+        r#"
+[[proxies]]
+name = "api"
+type = "http"
+local_port = 8080
+custom_domains = ["api.example.com"]
+"#
+    )
+    .unwrap();
+
+    let cfg = load::load_client_config(main_toml.to_str().unwrap()).unwrap();
+
+    assert_eq!(cfg.proxies.len(), 3);
+    assert!(cfg.proxies.iter().any(|p| p.name == "main_ssh"));
+    assert!(cfg.proxies.iter().any(|p| p.name == "web"));
+    assert!(cfg.proxies.iter().any(|p| p.name == "api"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -29,6 +29,7 @@ hex = { workspace = true }
 subtle = { workspace = true }
 chrono = { workspace = true }
 snap = { workspace = true }
+glob = { workspace = true }
 webpki-roots = { workspace = true }
 rustls-pemfile = { workspace = true }
 clap = { workspace = true }
