@@ -208,7 +208,7 @@ async fn message_loop(
                 handle_new_proxy(&payload, writer, run_id, cm, pm).await?;
             }
             msg::TYPE_CLOSE_PROXY => {
-                handle_close_proxy(&payload, writer, run_id, cm)?;
+                handle_close_proxy(&payload, writer, run_id, cm, pm).await?;
             }
             msg::TYPE_NEW_WORK_CONN => {
                 handle_new_work_conn(&payload, run_id, cm)?;
@@ -295,11 +295,18 @@ async fn handle_new_proxy(
     }
 
     // Get control and store proxy info
-    if let Some(_control) = cm.get(run_id) {
-        // TODO: Store proxy in proxy manager
+    if let Some(control) = cm.get(run_id) {
         tracing::info!(proxy_name = %proxy_name, "proxy registered");
 
-        // Build remote address
+        let mut ctrl = control.write().await;
+        if let Some(port) = new_proxy.remote_port {
+            if let Ok(p) = u16::try_from(port.unsigned_abs()) {
+                if p > 0 {
+                    ctrl.add_proxy_port(proxy_name.clone(), p);
+                }
+            }
+        }
+
         let remote_addr = if let Some(port) = new_proxy.remote_port {
             if port > 0 {
                 Some(format!("0.0.0.0:{port}"))
@@ -324,11 +331,12 @@ async fn handle_new_proxy(
 }
 
 /// Handle `CloseProxy` message - close an existing proxy.
-fn handle_close_proxy(
+async fn handle_close_proxy(
     payload: &[u8],
     _writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     run_id: &str,
-    _cm: &Arc<ControlManager>,
+    cm: &Arc<ControlManager>,
+    pm: &Arc<PortManager>,
 ) -> anyhow::Result<()> {
     let close_proxy: msg::CloseProxy = serde_json::from_slice(payload)?;
     let proxy_name = close_proxy.proxy_name.unwrap_or_default();
@@ -339,8 +347,14 @@ fn handle_close_proxy(
         "close proxy request"
     );
 
-    // TODO: Release port and cleanup proxy resources
-    
+    if let Some(control) = cm.get(run_id) {
+        let mut ctrl = control.write().await;
+        if let Some(port) = ctrl.remove_proxy_port(&proxy_name) {
+            pm.release(port);
+            tracing::info!(proxy_name = %proxy_name, port = port, "port released");
+        }
+    }
+
     tracing::info!(proxy_name = %proxy_name, "proxy closed");
     Ok(())
 }
@@ -480,6 +494,7 @@ mod tests {
     #[tokio::test]
     async fn test_handle_close_proxy() {
         let cm = Arc::new(ControlManager::new());
+        let pm = Arc::new(PortManager::new());
 
         let close_proxy = msg::CloseProxy {
             proxy_name: Some("test-proxy".into()),
@@ -487,8 +502,42 @@ mod tests {
         let payload = serde_json::to_vec(&close_proxy).unwrap();
 
         let mut writer = Vec::new();
-        handle_close_proxy(&payload, &mut writer, "test-run-id", &cm)
+        handle_close_proxy(&payload, &mut writer, "test-run-id", &cm, &pm)
+            .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_handle_close_proxy_releases_port() {
+        let cm = Arc::new(ControlManager::new());
+        let pm = Arc::new(PortManager::new());
+
+        // Register a control with a proxy port
+        let login = msg::Login {
+            run_id: Some("test-run-id".into()),
+            ..Default::default()
+        };
+        let mut control = crate::control::Control::new(login);
+        control.add_proxy_port("test-proxy".into(), 8080);
+        cm.add(control);
+
+        // Verify port is acquired
+        pm.acquire(8080).unwrap();
+        assert!(!pm.is_available(8080));
+
+        // Close the proxy
+        let close_proxy = msg::CloseProxy {
+            proxy_name: Some("test-proxy".into()),
+        };
+        let payload = serde_json::to_vec(&close_proxy).unwrap();
+
+        let mut writer = Vec::new();
+        handle_close_proxy(&payload, &mut writer, "test-run-id", &cm, &pm)
+            .await
+            .unwrap();
+
+        // Verify port is released
+        assert!(pm.is_available(8080));
     }
 
     #[tokio::test]

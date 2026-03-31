@@ -1,9 +1,10 @@
 use crate::control::Control;
 use dashmap::DashMap;
 use std::sync::Arc;
+use tokio::sync::RwLock;
 
 pub struct ControlManager {
-    controls: DashMap<String, Arc<Control>>,
+    controls: DashMap<String, Arc<RwLock<Control>>>,
 }
 
 impl ControlManager {
@@ -16,11 +17,11 @@ impl ControlManager {
 
     pub fn add(&self, control: Control) {
         let run_id = control.run_id.clone();
-        self.controls.insert(run_id, Arc::new(control));
+        self.controls.insert(run_id, Arc::new(RwLock::new(control)));
     }
 
     #[must_use]
-    pub fn get(&self, run_id: &str) -> Option<Arc<Control>> {
+    pub fn get(&self, run_id: &str) -> Option<Arc<RwLock<Control>>> {
         self.controls.get(run_id).map(|r| r.value().clone())
     }
 

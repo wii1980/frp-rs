@@ -8,6 +8,7 @@ pub struct Control {
     pub login_msg: msg::Login,
     work_conn_tx: mpsc::UnboundedSender<()>,
     work_conn_rx: mpsc::UnboundedReceiver<()>,
+    pub proxy_ports: std::collections::HashMap<String, u16>,
 }
 
 impl Control {
@@ -21,7 +22,16 @@ impl Control {
             login_msg: login,
             work_conn_tx: tx,
             work_conn_rx: rx,
+            proxy_ports: std::collections::HashMap::new(),
         }
+    }
+
+    pub fn add_proxy_port(&mut self, proxy_name: String, port: u16) {
+        self.proxy_ports.insert(proxy_name, port);
+    }
+
+    pub fn remove_proxy_port(&mut self, proxy_name: &str) -> Option<u16> {
+        self.proxy_ports.remove(proxy_name)
     }
 
     /// # Errors
