@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 use tokio::io::AsyncWrite;
-use tokio::net::TcpStream;
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::mpsc;
 use tokio::sync::RwLock;
 use frp_common::config::client::ClientConfig;
 use crate::control::Control;
+use crate::event::{Event, EventHandler, EventSender, LogEventHandler};
 use crate::proxy_manager::ProxyManager;
 use crate::visitor_manager::VisitorManager;
 
@@ -14,6 +16,8 @@ pub struct Service {
     control: Control,
     proxy_manager: Arc<RwLock<ProxyManager>>,
     visitor_manager: Arc<RwLock<VisitorManager>>,
+    event_sender: Option<EventSender>,
+    reload_config: Option<ClientConfig>,
 }
 
 impl Service {
@@ -21,30 +25,48 @@ impl Service {
     pub fn new(cfg: ClientConfig) -> Self {
         let proxy_manager = Arc::new(RwLock::new(ProxyManager::new()));
         let visitor_manager = Arc::new(RwLock::new(VisitorManager::new()));
-        let control = Control::new(cfg.common.clone(), proxy_manager.clone());
+        let mut control = Control::new(cfg.common.clone(), proxy_manager.clone());
 
-        Self {
+        let (event_sender, event_receiver) = crate::event::channel();
+        let event_sender: EventSender = event_sender.into();
+        control.set_event_sender(event_sender.clone());
+
+        let service = Self {
             cfg,
             control,
             proxy_manager,
             visitor_manager,
-        }
+            event_sender: Some(event_sender),
+            reload_config: None,
+        };
+
+        Service::spawn_event_handler(event_receiver);
+        service
     }
 
-    pub fn add_proxies(&mut self) {
+    fn spawn_event_handler(mut receiver: mpsc::UnboundedReceiver<Event>) {
+        let mut handler = LogEventHandler::new();
+        tokio::spawn(async move {
+            while let Some(event) = receiver.recv().await {
+                let _ = handler.handle(event).await;
+            }
+        });
+    }
+
+    pub async fn add_proxies(&mut self) {
         for proxy in &self.cfg.proxies {
-            self.proxy_manager.blocking_write().add(proxy.clone());
+            self.proxy_manager.write().await.add(proxy.clone());
         }
     }
 
-    pub fn add_visitors(&self) {
-        let visitor_manager = self.visitor_manager.blocking_write();
+    pub async fn add_visitors(&self) {
+        let visitor_manager = self.visitor_manager.write().await;
         for visitor in &self.cfg.visitors {
-            let config = visitor.clone();
-            visitor_manager.add(config);
+            visitor_manager.add_async(visitor.clone()).await;
         }
     }
 
+    #[allow(dead_code)]
     async fn start_visitors(&self) -> anyhow::Result<()> {
         let visitor_manager = self.visitor_manager.read().await;
         let visitors = visitor_manager.list().await;
@@ -64,6 +86,7 @@ impl Service {
         Ok(())
     }
 
+    #[allow(dead_code)]
     async fn register_proxies(
         &self,
         writer: &mut (impl AsyncWrite + Unpin),
@@ -75,12 +98,84 @@ impl Service {
         Ok(())
     }
 
-    pub async fn run(&mut self) -> anyhow::Result<()> {
-        self.add_proxies();
-        self.add_visitors();
+    pub fn set_reload_config(&mut self, cfg: ClientConfig) {
+        self.reload_config = Some(cfg);
+    }
 
-        let proxy_count = { self.proxy_manager.blocking_read().count() };
-        let visitor_count = { self.visitor_manager.blocking_read().visitor_count() };
+    async fn reload_proxies(&self) -> anyhow::Result<()> {
+        let Some(new_cfg) = &self.reload_config else {
+            return Ok(());
+        };
+
+        let current_proxies = {
+            let pm = self.proxy_manager.read().await;
+            let mut names = Vec::new();
+            for proxy in pm.list() {
+                names.push(proxy.name.clone());
+            }
+            names
+        };
+
+        let new_proxy_names: std::collections::HashSet<_> = new_cfg
+            .proxies
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+
+        let mut to_remove = Vec::new();
+        for name in &current_proxies {
+            if !new_proxy_names.contains(name) {
+                to_remove.push(name.clone());
+            }
+        }
+
+        for name in &to_remove {
+            tracing::info!(proxy = %name, "removing proxy");
+            self.proxy_manager.write().await.del(name.as_str());
+            if let Some(ref sender) = self.event_sender {
+                let _ = sender.proxy_closed(name.as_str());
+            }
+        }
+
+        let mut to_add = Vec::new();
+        for proxy in &new_cfg.proxies {
+            if !current_proxies.contains(&proxy.name) {
+                to_add.push(proxy.clone());
+            }
+        }
+
+        for proxy in &to_add {
+            tracing::info!(proxy = %proxy.name, "adding proxy");
+            self.proxy_manager.write().await.add(proxy.clone());
+            if let Some(ref sender) = self.event_sender {
+                let _ = sender.proxy_started(proxy.name.as_str());
+            }
+        }
+
+        if let Some(ref sender) = self.event_sender {
+            let _ = sender.config_reloaded();
+        }
+
+        Ok(())
+    }
+
+    async fn handle_sighup(&mut self) {
+        if let Some(new_cfg) = self.reload_config.take() {
+            tracing::info!("reloading configuration");
+            self.cfg = new_cfg;
+
+            if let Err(e) = self.reload_proxies().await {
+                tracing::error!(error = %e, "failed to reload proxies");
+            }
+        }
+    }
+
+    pub async fn run(&mut self) -> anyhow::Result<()> {
+        self.add_proxies().await;
+        self.add_visitors().await;
+
+        let proxy_count = { self.proxy_manager.read().await.count() };
+        let visitor_count = { self.visitor_manager.read().await.visitor_count() };
 
         tracing::info!(
             server = %self.cfg.common.server_addr,
@@ -90,20 +185,74 @@ impl Service {
             "frpc starting"
         );
 
-        self.control.login().await?;
+        let mut sighup = signal(SignalKind::hangup())?;
 
-        tracing::info!(run_id = %self.control.run_id, "connected to server");
+        loop {
+            tokio::select! {
+                result = self.control.run_with_reconnect() => {
+                    match result {
+                        Ok(()) => {
+                            tracing::info!("control loop ended normally");
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "connection failed, exiting");
+                            return Err(e);
+                        }
+                    }
+                }
+                _ = sighup.recv() => {
+                    self.handle_sighup().await;
+                }
+            }
+        }
+    }
+}
 
-        self.start_visitors().await?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        let addr = format!("{0}:{1}", self.cfg.common.server_addr, self.cfg.common.server_port);
-        let stream = TcpStream::connect(&addr).await?;
-        let (reader, writer) = tokio::io::split(stream);
-        let mut reader = tokio::io::BufReader::new(reader);
-        let mut writer = tokio::io::BufWriter::new(writer);
+    #[tokio::test]
+    async fn test_service_new() {
+        let cfg = ClientConfig::default();
+        let service = Service::new(cfg);
+        assert!(service.event_sender.is_some());
+    }
 
-        self.register_proxies(&mut writer).await?;
+    #[tokio::test]
+    async fn test_service_add_proxies() {
+        let mut cfg = ClientConfig::default();
+        cfg.proxies.push(frp_common::config::proxy::ProxyConfig {
+            name: "test".into(),
+            r#type: "tcp".into(),
+            remote_port: 8080,
+            ..Default::default()
+        });
 
-        self.control.run(&mut reader, &mut writer).await
+        let mut service = Service::new(cfg);
+        service.add_proxies().await;
+
+        let count = service.proxy_manager.read().await.count();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn test_service_set_reload_config() {
+        let cfg = ClientConfig::default();
+        let mut service = Service::new(cfg);
+
+        let new_cfg = ClientConfig {
+            common: frp_common::config::client::ClientCommonConfig {
+                server_addr: "newhost".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        service.set_reload_config(new_cfg.clone());
+
+        assert!(service.reload_config.is_some());
+        assert_eq!(service.reload_config.as_ref().unwrap().common.server_addr, "newhost");
     }
 }

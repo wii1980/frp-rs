@@ -94,6 +94,51 @@ fn load_key(path: Option<&str>) -> Result<rustls::pki_types::PrivateKeyDer<'stat
         .ok_or_else(|| "no private key found".into())
 }
 
+/// TLS first byte marker (0x17) used in Go frp to signal TLS before handshake.
+const TLS_FIRST_BYTE: u8 = 0x17;
+
+/// Peek at the first byte to detect TLS signal (0x17).
+///
+/// Returns true if the first byte is the TLS marker byte.
+///
+/// # Errors
+/// Returns error if peek fails.
+pub async fn peek_tls_first_byte(stream: &mut tokio::net::TcpStream) -> Result<bool, String> {
+    let mut buf = [0u8; 1];
+    let n = stream.peek(&mut buf).await
+        .map_err(|e| format!("peek failed: {e}"))?;
+    if n == 0 {
+        return Err("connection closed".into());
+    }
+    Ok(buf[0] == TLS_FIRST_BYTE)
+}
+
+/// Consume (read and discard) the TLS first byte marker.
+///
+/// # Errors
+/// Returns error if read fails or first byte is not 0x17.
+pub async fn consume_tls_first_byte(stream: &mut tokio::net::TcpStream) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 1];
+    stream.read_exact(&mut buf).await
+        .map_err(|e| format!("read first byte failed: {e}"))?;
+    if buf[0] != TLS_FIRST_BYTE {
+        return Err(format!("unexpected first byte: 0x{:02x}", buf[0]));
+    }
+    Ok(())
+}
+
+/// Write the TLS first byte marker (0x17).
+///
+/// # Errors
+/// Returns error if write fails.
+pub async fn write_tls_first_byte(stream: &mut tokio::net::TcpStream) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    stream.write_all(&[TLS_FIRST_BYTE]).await
+        .map_err(|e| format!("write first byte failed: {e}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +148,45 @@ mod tests {
         let (cert, key) = new_random_self_signed_cert().expect("generate cert");
         assert!(!cert.is_empty());
         assert!(!key.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_peek_tls_first_byte() {
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(&[0x17, 0x01, 0x02]).await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let is_tls = peek_tls_first_byte(&mut stream).await.unwrap();
+        assert!(is_tls);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_write_and_peek_tls_first_byte() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            consume_tls_first_byte(&mut stream).await.unwrap();
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        write_tls_first_byte(&mut stream).await.unwrap();
+        handle.await.unwrap();
     }
 }

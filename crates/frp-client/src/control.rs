@@ -5,6 +5,7 @@ use frp_common::auth;
 use frp_common::config::client::ClientCommonConfig;
 use frp_common::config::common::AuthMethod;
 use frp_common::msg;
+use crate::event::{Event, EventSender};
 use crate::proxy_manager::ProxyManager;
 use crate::proxy_wrapper::ProxyWrapper;
 
@@ -14,11 +15,15 @@ pub struct Control {
     setter: Arc<dyn auth::Setter + Send + Sync>,
     proxy_manager: Arc<RwLock<ProxyManager>>,
     heartbeat_interval: std::time::Duration,
+    event_sender: Option<EventSender>,
 }
 
 impl Control {
     #[must_use]
-    pub fn new(config: ClientCommonConfig, proxy_manager: Arc<RwLock<ProxyManager>>) -> Self {
+    pub fn new(
+        config: ClientCommonConfig,
+        proxy_manager: Arc<RwLock<ProxyManager>>,
+    ) -> Self {
         let setter: Arc<dyn auth::Setter + Send + Sync> = match config.auth.method {
             AuthMethod::Token => Arc::new(auth::TokenAuth::new(
                 config.auth.additional_scopes.clone(),
@@ -39,6 +44,17 @@ impl Control {
             setter,
             proxy_manager,
             heartbeat_interval,
+            event_sender: None,
+        }
+    }
+
+    pub fn set_event_sender(&mut self, sender: EventSender) {
+        self.event_sender = Some(sender);
+    }
+
+    fn emit_event(&self, event: Event) {
+        if let Some(ref sender) = self.event_sender {
+            let _ = sender.send(event);
         }
     }
 
@@ -89,7 +105,9 @@ impl Control {
         Ok(())
     }
 
-    /// Run the control loop with heartbeat and message handling.
+    const MAX_RECONNECT_DELAY: u64 = 30;
+
+    /// Run the control loop with heartbeat, message handling, and auto-reconnection.
     ///
     /// # Errors
     /// Returns error if connection fails or critical error occurs.
@@ -114,9 +132,11 @@ impl Control {
                             if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
                                 if io_err.kind() == std::io::ErrorKind::UnexpectedEof {
                                     tracing::info!("connection closed by server");
+                                    self.emit_event(Event::connection_lost());
                                     return Ok(());
                                 }
                             }
+                            self.emit_event(Event::connection_lost());
                             return Err(e);
                         }
                     }
@@ -124,11 +144,76 @@ impl Control {
                 _ = heartbeat_interval.tick() => {
                     if let Err(e) = self.send_ping(writer).await {
                         tracing::error!(error = %e, "heartbeat failed");
+                        self.emit_event(Event::connection_lost());
                         return Err(e);
                     }
                 }
             }
         }
+    }
+
+    /// Run with auto-reconnection. This method handles connection loss and retries.
+    ///
+    /// # Errors
+    /// Returns error if connection fails after all retry attempts.
+    pub async fn run_with_reconnect(
+        &mut self,
+    ) -> anyhow::Result<()> {
+        let mut reconnect_delay: u64 = 1;
+
+        loop {
+            tracing::info!(
+                server = %self.config.server_addr,
+                port = self.config.server_port,
+                "connecting to server"
+            );
+
+            match self.login_and_run().await {
+                Ok(()) => {
+                    tracing::info!("control loop ended normally");
+                    return Ok(());
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "connection error, will retry");
+
+                    if reconnect_delay > 1 {
+                        self.emit_event(Event::connection_lost());
+                    }
+
+                    if reconnect_delay >= Self::MAX_RECONNECT_DELAY {
+                        tracing::warn!(
+                            delay = reconnect_delay,
+                            "max reconnect delay reached, stopping"
+                        );
+                        return Err(e);
+                    }
+
+                    tracing::info!(delay = reconnect_delay, "retrying connection");
+                    tokio::time::sleep(std::time::Duration::from_secs(reconnect_delay)).await;
+
+                    reconnect_delay = (reconnect_delay * 2).min(Self::MAX_RECONNECT_DELAY);
+                }
+            }
+        }
+    }
+
+    async fn login_and_run(&mut self) -> anyhow::Result<()> {
+        self.login().await?;
+        self.emit_event(Event::connection_restored());
+
+        let addr = format!("{}:{}", self.config.server_addr, self.config.server_port);
+        let stream = TcpStream::connect(&addr).await?;
+        let (reader, writer) = tokio::io::split(stream);
+        let mut reader = tokio::io::BufReader::new(reader);
+        let mut writer = tokio::io::BufWriter::new(writer);
+
+        let proxy_manager = self.proxy_manager.read().await;
+        for proxy in proxy_manager.list() {
+            self.new_proxy(&mut writer, proxy).await?;
+        }
+        drop(proxy_manager);
+
+        self.run(&mut reader, &mut writer).await
     }
 
     async fn handle_message(
@@ -149,12 +234,18 @@ impl Control {
                         error = %err,
                         "proxy registration failed"
                     );
+                    if let Some(name) = resp.proxy_name {
+                        self.emit_event(Event::proxy_failed(name, err));
+                    }
                 } else {
                     tracing::info!(
                         proxy = ?resp.proxy_name,
                         remote = ?resp.remote_addr,
                         "proxy registered"
                     );
+                    if let Some(name) = resp.proxy_name.clone() {
+                        self.emit_event(Event::proxy_started(name));
+                    }
                 }
             }
             msg::TYPE_REQ_WORK_CONN => {
@@ -164,6 +255,9 @@ impl Control {
             msg::TYPE_CLOSE_PROXY => {
                 let close: msg::CloseProxy = serde_json::from_slice(payload)?;
                 tracing::info!(proxy = ?close.proxy_name, "proxy closed by server");
+                if let Some(name) = close.proxy_name {
+                    self.emit_event(Event::proxy_closed(name));
+                }
             }
             _ => {
                 tracing::warn!(msg_type, "unexpected message type");
@@ -438,5 +532,32 @@ mod tests {
         let control = Control::new(config, proxy_manager);
 
         assert_eq!(control.heartbeat_interval, std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn test_control_max_reconnect_delay() {
+        assert_eq!(Control::MAX_RECONNECT_DELAY, 30);
+    }
+
+    #[test]
+    fn test_control_event_sender_default() {
+        let config = ClientCommonConfig::default();
+        let proxy_manager = Arc::new(RwLock::new(ProxyManager::new()));
+        let control = Control::new(config, proxy_manager);
+
+        assert!(control.event_sender.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_control_set_event_sender() {
+        let config = ClientCommonConfig::default();
+        let proxy_manager = Arc::new(RwLock::new(ProxyManager::new()));
+        let mut control = Control::new(config, proxy_manager);
+
+        let (sender, _receiver) = crate::event::channel();
+        let sender: crate::event::EventSender = sender.into();
+        control.set_event_sender(sender);
+
+        assert!(control.event_sender.is_some());
     }
 }

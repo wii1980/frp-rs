@@ -6,4 +6,7 @@ pub mod websocket;
 
 pub use connector::{Connector, ConnectorFactory, TcpConnector, TlsConnector};
 pub use crypto::{CryptoReader, CryptoWriter};
-pub use tls::{new_client_tls_config, new_random_self_signed_cert, new_server_tls_config};
+pub use tls::{
+    new_client_tls_config, new_random_self_signed_cert, new_server_tls_config,
+    peek_tls_first_byte, consume_tls_first_byte, write_tls_first_byte,
+};

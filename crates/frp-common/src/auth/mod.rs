@@ -2,6 +2,39 @@ use crate::config::common::AuthScope;
 use crate::msg;
 use subtle::ConstantTimeEq;
 
+/// Read auth token from a file path.
+///
+/// # Errors
+/// Returns error string if file cannot be read or trimmed.
+pub async fn read_token_from_file(path: &str) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("token file path is empty".into());
+    }
+    let content = tokio::fs::read_to_string(path).await
+        .map_err(|e| format!("failed to read token file {path}: {e}"))?;
+    let token = content.trim().to_string();
+    if token.is_empty() {
+        return Err(format!("token file {path} is empty"));
+    }
+    Ok(token)
+}
+
+/// Resolve token from optional file source or inline value.
+///
+/// # Errors
+/// Returns error string if file reading fails.
+pub async fn resolve_token(
+    inline_token: &str,
+    token_source: Option<&crate::config::server::ValueSource>,
+) -> Result<String, String> {
+    if let Some(source) = token_source {
+        if source.r#type == "file" && !source.file.path.is_empty() {
+            return read_token_from_file(&source.file.path).await;
+        }
+    }
+    Ok(inline_token.to_string())
+}
+
 /// Compute MD5 auth key from token and timestamp (matches Go `GetAuthKey`).
 #[must_use]
 pub fn get_auth_key(token: &str, timestamp: i64) -> String {
