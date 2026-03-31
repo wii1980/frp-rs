@@ -23,7 +23,10 @@ quinn = { workspace = true }
 tokio-tungstenite = { workspace = true }
 aes = { workspace = true }
 cfb-mode = { workspace = true }
+sha2 = { workspace = true }
 snap = { workspace = true }
+webpki-roots = { workspace = true }
+rustls-pemfile = { workspace = true }
 clap = { workspace = true }
 
 [lints]

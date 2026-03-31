@@ -65,6 +65,11 @@ tokio-tungstenite = "0.26"
 # 加密
 aes = "0.8"
 cfb-mode = "0.8"
+sha2 = "0.10"
+
+# TLS
+webpki-roots = "0.26"
+rustls-pemfile = "2"
 
 # 压缩
 snap = "1"
