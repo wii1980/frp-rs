@@ -33,6 +33,11 @@ impl ControlManager {
     pub fn count(&self) -> usize {
         self.controls.len()
     }
+
+    #[must_use]
+    pub fn get_all(&self) -> Vec<Arc<RwLock<Control>>> {
+        self.controls.iter().map(|r| r.value().clone()).collect()
+    }
 }
 
 impl Default for ControlManager {
