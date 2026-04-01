@@ -6,10 +6,12 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use frp_common::config::visitor::VisitorConfig;
 use frp_common::msg::{self, NewVisitorConn, NewVisitorConnResp};
+use crate::xtcp::XtcpVisitor;
 
 pub enum Visitor {
     Stcp(StcpVisitor),
     Sudp(SudpVisitor),
+    Xtcp(XtcpVisitor),
 }
 
 impl Visitor {
@@ -17,6 +19,7 @@ impl Visitor {
         match self {
             Self::Stcp(v) => v.run_inner().await,
             Self::Sudp(v) => v.run_inner().await,
+            Self::Xtcp(v) => v.run_inner().await,
         }
     }
 
@@ -24,6 +27,7 @@ impl Visitor {
         match self {
             Self::Stcp(v) => v.close(),
             Self::Sudp(v) => v.close(),
+            Self::Xtcp(v) => v.close(),
         }
     }
 
@@ -32,6 +36,7 @@ impl Visitor {
         match self {
             Self::Stcp(v) => v.name(),
             Self::Sudp(v) => v.name(),
+            Self::Xtcp(v) => v.name(),
         }
     }
 
@@ -39,6 +44,7 @@ impl Visitor {
         match self {
             Self::Stcp(v) => v.set_run_id(run_id),
             Self::Sudp(v) => v.set_run_id(run_id),
+            Self::Xtcp(v) => v.set_run_id(run_id),
         }
     }
 }
@@ -414,7 +420,8 @@ pub fn create_visitor(
             Ok(Visitor::Sudp(visitor))
         }
         "xtcp" => {
-            anyhow::bail!("XTCP visitor not yet implemented")
+            let visitor = XtcpVisitor::new(config, server_addr, server_port, secret_key);
+            Ok(Visitor::Xtcp(visitor))
         }
         _ => {
             anyhow::bail!("unknown visitor type: {}", config.r#type)

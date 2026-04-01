@@ -8,3 +8,4 @@ pub mod proxy_registry;
 pub mod vhost;
 pub mod client_registry;
 pub mod group;
+pub mod nat_hole;
