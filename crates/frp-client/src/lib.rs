@@ -6,3 +6,6 @@ pub mod service;
 pub mod visitor;
 pub mod visitor_manager;
 pub mod xtcp;
+
+#[cfg(target_os = "linux")]
+pub mod virtual_net;
