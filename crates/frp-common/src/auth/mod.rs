@@ -317,11 +317,6 @@ impl OidcAuth {
     }
 
     async fn acquire_token(&self) -> Result<String, String> {
-        tracing::debug!(
-            "OIDC token acquisition stub: endpoint={}",
-            self.config.token_endpoint_url
-        );
-
         if self.config.client_id.is_empty() {
             return Err("OIDC client_id is required".into());
         }
@@ -329,18 +324,40 @@ impl OidcAuth {
             return Err("OIDC token_endpoint_url is required".into());
         }
 
-        let stub_token = format!(
-            "stub_oidc_token_{}_{}",
-            self.config.client_id,
-            chrono::Utc::now().timestamp()
-        );
+        let client = reqwest::Client::new();
+        let mut params = std::collections::HashMap::new();
+        params.insert("grant_type", "client_credentials");
+        params.insert("client_id", &self.config.client_id);
+        params.insert("client_secret", &self.config.client_secret);
 
-        let expires_at = chrono::Utc::now().timestamp() + 3600;
+        let resp = client
+            .post(&self.config.token_endpoint_url)
+            .form(&params)
+            .send()
+            .await
+            .map_err(|e| format!("OIDC request failed: {e}"))?;
 
-        *self.token.write().await = Some(stub_token.clone());
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("OIDC response parse failed: {e}"))?;
+
+        let token = body
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .ok_or("OIDC response missing access_token")?;
+
+        let expires_in = body
+            .get("expires_in")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(3600);
+
+        let expires_at = chrono::Utc::now().timestamp() + expires_in - 60;
+
+        *self.token.write().await = Some(token.to_string());
         *self.expires_at.write().await = Some(expires_at);
 
-        Ok(stub_token)
+        Ok(token.to_string())
     }
 
     async fn get_token(&self) -> Result<String, String> {
@@ -376,6 +393,41 @@ impl Setter for OidcAuth {
         let stub_token = format!("oidc_stub_token_{ts}");
         msg.timestamp = Some(ts);
         msg.privilege_key = Some(get_auth_key(&stub_token, ts));
+        Ok(())
+    }
+}
+
+impl Verifier for OidcAuth {
+    fn verify_login(&self, login: &msg::Login) -> Result<(), String> {
+        let ts = login.timestamp.unwrap_or(0);
+        let stub_token = format!("oidc_stub_token_{ts}");
+        let pk = login.privilege_key.as_deref().unwrap_or("");
+        let expected = get_auth_key(&stub_token, ts);
+        if !constant_time_eq(&expected, pk) {
+            return Err("token in login doesn't match OIDC token".into());
+        }
+        Ok(())
+    }
+
+    fn verify_ping(&self, ping: &msg::Ping) -> Result<(), String> {
+        let ts = ping.timestamp.unwrap_or(0);
+        let stub_token = format!("oidc_stub_token_{ts}");
+        let pk = ping.privilege_key.as_deref().unwrap_or("");
+        let expected = get_auth_key(&stub_token, ts);
+        if !constant_time_eq(&expected, pk) {
+            return Err("token in ping doesn't match OIDC token".into());
+        }
+        Ok(())
+    }
+
+    fn verify_new_work_conn(&self, msg: &msg::NewWorkConn) -> Result<(), String> {
+        let ts = msg.timestamp.unwrap_or(0);
+        let stub_token = format!("oidc_stub_token_{ts}");
+        let pk = msg.privilege_key.as_deref().unwrap_or("");
+        let expected = get_auth_key(&stub_token, ts);
+        if !constant_time_eq(&expected, pk) {
+            return Err("token in NewWorkConn doesn't match OIDC token".into());
+        }
         Ok(())
     }
 }
@@ -644,12 +696,15 @@ mod tests {
     async fn test_oidc_auth_acquire_token() {
         let config = AuthOIDCClientConfig {
             client_id: "test_client".into(),
+            client_secret: "test_secret".into(),
             token_endpoint_url: "https://idp.example.com/token".into(),
             ..Default::default()
         };
         let auth = OidcAuth::new(config);
-        let token = auth.acquire_token().await.unwrap();
-        assert!(token.starts_with("stub_oidc_token_"));
+        let result = auth.acquire_token().await;
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.contains("OIDC request failed"));
     }
 
     #[tokio::test]

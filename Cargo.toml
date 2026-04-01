@@ -96,3 +96,6 @@ frp-client = { path = "crates/frp-client" }
 axum = { version = "0.8", features = ["tokio"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors"] }
+
+# HTTP Client
+reqwest = { version = "0.12", features = ["json"] }
