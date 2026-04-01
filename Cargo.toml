@@ -62,6 +62,7 @@ quinn = "0.11"
 # WebSocket
 tokio-tungstenite = "0.26"
 futures-util = "0.3"
+tokio-yamux = "0.3"
 
 # 加密
 aes = "0.8"

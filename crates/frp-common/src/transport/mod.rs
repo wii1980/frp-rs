@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod snappy;
 pub mod tls;
 pub mod websocket;
+pub mod yamux;
 
 pub use connector::{Connector, ConnectorFactory, TcpConnector, TlsConnector};
 pub use crypto::{CryptoReader, CryptoWriter};
@@ -10,4 +11,7 @@ pub use snappy::{SnappyReader, SnappyWriter};
 pub use tls::{
     new_client_tls_config, new_random_self_signed_cert, new_server_tls_config,
     peek_tls_first_byte, consume_tls_first_byte, write_tls_first_byte,
+};
+pub use yamux::{
+    new_client_session, new_config as yamux_config, new_server_session, YamuxSession, YamuxStream,
 };

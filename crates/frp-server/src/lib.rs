@@ -6,3 +6,5 @@ pub mod port_manager;
 pub mod proxy;
 pub mod proxy_registry;
 pub mod vhost;
+pub mod client_registry;
+pub mod group;

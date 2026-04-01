@@ -35,6 +35,8 @@ rustls-pemfile = { workspace = true }
 clap = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
+tokio-yamux = { workspace = true }
+futures-util = { workspace = true }
 
 [lints]
 workspace = true

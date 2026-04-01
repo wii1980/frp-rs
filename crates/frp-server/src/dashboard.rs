@@ -1,4 +1,7 @@
+#![allow(clippy::redundant_closure_for_method_calls)]
+
 use std::net::SocketAddr;
+use std::fmt::Write;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -93,6 +96,7 @@ pub fn create_router(
         .route("/api/client", get(list_clients))
         .route("/api/client/{run_id}", get(get_client))
         .route("/api/client/{run_id}", delete(disconnect_client))
+        .route("/metrics", get(metrics))
         .layer(CorsLayer::permissive())
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -231,6 +235,46 @@ async fn disconnect_client(
     }
     state.control_manager.del(&run_id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn metrics(State(state): State<AppState>) -> String {
+    let mut output = String::new();
+
+    let running_names = state.registry.get_running();
+    let total_proxies = running_names.len();
+    writeln!(output, "frps_proxies_total {total_proxies}").unwrap();
+
+    let mut total_connections: u64 = 0;
+    let mut active_connections: u64 = 0;
+    let mut total_traffic_in: u64 = 0;
+    let mut total_traffic_out: u64 = 0;
+
+    for name in &running_names {
+        if let Some(rt) = state.registry.get(name) {
+            let ptype = &rt.proxy_type;
+            let conn = rt.stats.total_connections.load(std::sync::atomic::Ordering::Relaxed);
+            let active = rt.stats.active_connections.load(std::sync::atomic::Ordering::Relaxed);
+            let traffic_in = rt.stats.bytes_received.load(std::sync::atomic::Ordering::Relaxed);
+            let traffic_out = rt.stats.bytes_sent.load(std::sync::atomic::Ordering::Relaxed);
+
+            total_connections += conn;
+            active_connections += active;
+            total_traffic_in += traffic_in;
+            total_traffic_out += traffic_out;
+
+            writeln!(output, "frps_connections_total{{type=\"{ptype}\"}} {conn}").unwrap();
+            writeln!(output, "frps_connections_active{{type=\"{ptype}\"}} {active}").unwrap();
+            writeln!(output, "frps_traffic_bytes_total{{type=\"{ptype}\",direction=\"in\"}} {traffic_in}").unwrap();
+            writeln!(output, "frps_traffic_bytes_total{{type=\"{ptype}\",direction=\"out\"}} {traffic_out}").unwrap();
+        }
+    }
+
+    writeln!(output, "frps_connections_total {total_connections}").unwrap();
+    writeln!(output, "frps_connections_active {active_connections}").unwrap();
+    writeln!(output, "frps_traffic_bytes_total{{direction=\"in\"}} {total_traffic_in}").unwrap();
+    writeln!(output, "frps_traffic_bytes_total{{direction=\"out\"}} {total_traffic_out}").unwrap();
+
+    output
 }
 
 #[cfg(test)]
