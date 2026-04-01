@@ -66,7 +66,6 @@ impl Service {
         }
     }
 
-    #[allow(dead_code)]
     async fn start_visitors(&self) -> anyhow::Result<()> {
         let visitor_manager = self.visitor_manager.read().await;
         let visitors = visitor_manager.list().await;
@@ -173,6 +172,13 @@ impl Service {
     pub async fn run(&mut self) -> anyhow::Result<()> {
         self.add_proxies().await;
         self.add_visitors().await;
+
+        // Start visitors as background tasks
+        if !self.cfg.visitors.is_empty() {
+            if let Err(e) = self.start_visitors().await {
+                tracing::warn!(error = %e, "failed to start some visitors");
+            }
+        }
 
         let proxy_count = { self.proxy_manager.read().await.count() };
         let visitor_count = { self.visitor_manager.read().await.visitor_count() };
