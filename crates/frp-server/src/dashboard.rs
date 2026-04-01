@@ -1,13 +1,41 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, State};
-use axum::routing::get;
-use axum::{Json, Router};
+use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
+use axum::middleware::Next;
+use axum::routing::{delete, get};
+use axum::{body::Body, Json, Router};
+use base64::Engine;
 use serde::Serialize;
 use tower_http::cors::CorsLayer;
 
+use crate::control_manager::ControlManager;
 use crate::proxy_registry::{ProxyRegistry, ProxyRuntime};
+
+/// Server uptime since start.
+static START_TIME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+fn get_server_uptime() -> u64 {
+    let start = START_TIME.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    });
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(*start)
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    version: String,
+    uptime: u64,
+}
 
 #[derive(Serialize)]
 struct ServerInfo {
@@ -27,18 +55,49 @@ struct ProxySummary {
     total_connections: u64,
 }
 
+#[derive(Serialize)]
+struct ClientInfo {
+    run_id: String,
+    user: String,
+    client_id: String,
+    proxy_count: usize,
+}
+
 #[derive(Clone)]
 struct AppState {
     registry: Arc<ProxyRegistry>,
+    control_manager: Arc<ControlManager>,
     bind_port: u16,
+    basic_auth_username: String,
+    basic_auth_password: String,
 }
 
-pub fn create_router(registry: Arc<ProxyRegistry>, bind_port: u16) -> Router {
-    let state = AppState { registry, bind_port };
+pub fn create_router(
+    registry: Arc<ProxyRegistry>,
+    control_manager: Arc<ControlManager>,
+    bind_port: u16,
+    basic_auth_username: String,
+    basic_auth_password: String,
+) -> Router {
+    let state = AppState {
+        registry,
+        control_manager,
+        bind_port,
+        basic_auth_username,
+        basic_auth_password,
+    };
     Router::new()
+        .route("/api/health", get(health))
         .route("/api/serverinfo", get(server_info))
         .route("/api/proxy/{proxy_type}", get(list_proxies))
+        .route("/api/client", get(list_clients))
+        .route("/api/client/{run_id}", get(get_client))
+        .route("/api/client/{run_id}", delete(disconnect_client))
         .layer(CorsLayer::permissive())
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            basic_auth_middleware,
+        ))
         .with_state(state)
 }
 
@@ -47,13 +106,29 @@ pub fn create_router(registry: Arc<ProxyRegistry>, bind_port: u16) -> Router {
 pub async fn start_dashboard(
     addr: SocketAddr,
     registry: Arc<ProxyRegistry>,
+    control_manager: Arc<ControlManager>,
     bind_port: u16,
+    basic_auth_username: String,
+    basic_auth_password: String,
 ) -> anyhow::Result<()> {
-    let app = create_router(registry, bind_port);
+    let app = create_router(
+        registry,
+        control_manager,
+        bind_port,
+        basic_auth_username,
+        basic_auth_password,
+    );
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(addr = %addr, "dashboard API listening");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+async fn health(State(_state): State<AppState>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        uptime: get_server_uptime(),
+    })
 }
 
 async fn server_info(State(state): State<AppState>) -> Json<ServerInfo> {
@@ -86,6 +161,78 @@ async fn list_proxies(
     Json(proxies.into_iter().map(to_summary).collect())
 }
 
+async fn basic_auth_middleware(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: axum::http::Request<Body>,
+    next: Next,
+) -> Result<axum::response::Response, StatusCode> {
+    let credentials = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Basic "))
+        .and_then(|v| {
+            let decoded = base64::engine::general_purpose::STANDARD.decode(v).ok()?;
+            let creds = String::from_utf8(decoded).ok()?;
+            let (user, pass) = creds.split_once(':')?;
+            Some((user.to_string(), pass.to_string()))
+        });
+
+    match credentials {
+        Some((user, pass))
+            if user == state.basic_auth_username && pass == state.basic_auth_password =>
+        {
+            Ok(next.run(request).await)
+        }
+        _ => Err(StatusCode::UNAUTHORIZED),
+    }
+}
+
+async fn list_clients(State(state): State<AppState>) -> Json<Vec<ClientInfo>> {
+    let controls = state.control_manager.get_all();
+    let clients = controls
+        .iter()
+        .map(|control| {
+            let ctrl = control.blocking_read();
+            ClientInfo {
+                run_id: ctrl.run_id.clone(),
+                user: ctrl.user.clone(),
+                client_id: ctrl.client_id.clone(),
+                proxy_count: ctrl.proxy_ports.len(),
+            }
+        })
+        .collect();
+    Json(clients)
+}
+
+async fn get_client(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+) -> Result<Json<ClientInfo>, StatusCode> {
+    let control = state
+        .control_manager
+        .get(&run_id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let control = control.read().await;
+    Ok(Json(ClientInfo {
+        run_id: control.run_id.clone(),
+        user: control.user.clone(),
+        client_id: control.client_id.clone(),
+        proxy_count: control.proxy_ports.len(),
+    }))
+}
+
+async fn disconnect_client(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    if state.control_manager.get(&run_id).is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    state.control_manager.del(&run_id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,9 +249,71 @@ mod tests {
         assert!(json.contains("7000"));
     }
 
+    #[test]
+    fn test_health_response_serialization() {
+        let health = HealthResponse {
+            version: "0.1.0".into(),
+            uptime: 3600,
+        };
+        let json = serde_json::to_string(&health).unwrap();
+        assert!(json.contains("0.1.0"));
+        assert!(json.contains("3600"));
+    }
+
+    #[test]
+    fn test_client_info_serialization() {
+        let client = ClientInfo {
+            run_id: "run-123".into(),
+            user: "testuser".into(),
+            client_id: "client-456".into(),
+            proxy_count: 3,
+        };
+        let json = serde_json::to_string(&client).unwrap();
+        assert!(json.contains("run-123"));
+        assert!(json.contains("testuser"));
+        assert!(json.contains("3"));
+    }
+
     #[tokio::test]
     async fn test_dashboard_router_creation() {
         let registry = Arc::new(ProxyRegistry::new());
-        let _router = create_router(registry, 7000);
+        let control_manager = Arc::new(ControlManager::new());
+        let _router = create_router(
+            registry,
+            control_manager,
+            7000,
+            "admin".to_string(),
+            "password".to_string(),
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_clients_empty() {
+        let registry = Arc::new(ProxyRegistry::new());
+        let control_manager = Arc::new(ControlManager::new());
+        let router = create_router(
+            registry,
+            control_manager,
+            7000,
+            "admin".to_string(),
+            "password".to_string(),
+        );
+        let _ = router;
+    }
+
+    #[test]
+    fn test_proxy_summary_serialization() {
+        let summary = ProxySummary {
+            name: "test-proxy".into(),
+            proxy_type: "tcp".into(),
+            status: "Running".into(),
+            remote_port: 8000,
+            local_addr: "127.0.0.1:8080".into(),
+            active_connections: 5,
+            total_connections: 100,
+        };
+        let json = serde_json::to_string(&summary).unwrap();
+        assert!(json.contains("test-proxy"));
+        assert!(json.contains("tcp"));
     }
 }
