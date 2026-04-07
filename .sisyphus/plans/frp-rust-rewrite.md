@@ -3,8 +3,8 @@
 > 基于 `doc/project-architecture.md` 架构文档，使用 Rust 语言从零实现 frp (fast reverse proxy) 系统。
 > 项目根目录：与 frp-go 同级的 `frp-rs/` 目录（在 `/home/wii/data/works2/frp-rs/`）。
 
-**最后更新**: 2026-04-07 (第十次更新 — 统计数据校准)
-**更新说明**: 校准代码统计（204 tests 全部通过，49 源文件，~13,259 行），修正各 crate 行数和测试数
+**最后更新**: 2026-04-07 (第十一次更新 — P5-P8 完成度校准)
+**更新说明**: 校准 P5-P8 完成度（P5: 98%→95%, P6: 98%→95%, P7: 90%→85%, P8: 60%→75%），补勾 BasicAuth/TLS/AdminAPI/Metrics 已实现项
 
 ---
 
@@ -17,17 +17,17 @@
 | P2 | 配置系统 | ✅ 100% | 快速代理 CLI 参数已实现，环境变量/include 已完成 |
 | P3 | 传输层 | ✅ 100% | TCP+TLS+WebSocket+yamux+加密+压缩+QUIC 全部完成 |
 | P4 | 认证系统 | ✅ 100% | Token+TokenSource+OIDC 真实 HTTP 调用+7 测试通过已完成 |
-| P5 | 服务端核心 | ✅ 98% | ControlManager+ProxyRegistry+ClientRegistry+GroupController+QUIC Listener 已完成 |
-| P6 | 客户端核心 | ✅ 98% | 事件系统+热重载+work_conn 转发+visitor+XTCP+Connector 抽象已完成 |
-| P7 | 代理实现 | ✅ 90% | 服务端 TCP/UDP/HTTP/WS 完成，客户端 TCP/UDP/HTTP/STCP/XTCP 完成 |
-| P8 | 高级特性 | ✅ 60% | Dashboard+Plugin+NAT打洞+Metrics 已完成，Admin API 待实现 |
+| P5 | 服务端核心 | ✅ 95% | ControlManager+ProxyRegistry+ClientRegistry+GroupController+QUIC Listener 已完成，SessionContext+服务端 VisitorManager 待实现 |
+| P6 | 客户端核心 | ✅ 95% | 事件系统+热重载+work_conn 转发+visitor+XTCP+Connector 抽象已完成 |
+| P7 | 代理实现 | ✅ 85% | 服务端 TCP/UDP/HTTP/WS 完成，客户端 TCP/UDP/HTTP/STCP/XTCP 完成，加密/压缩/BandwidthLimiter 未集成到 join |
+| P8 | 高级特性 | ✅ 75% | Dashboard(BasicAuth+TLS)+AdminAPI+Plugin+NAT打洞+Metrics 已完成，VirtualNet 仅骨架 |
 | P9 | 集成测试 | 🔶 40% | 204 单元测试，E2E 和 Go 兼容性测试标记 ignore 待运行 |
 
-**整体进度**: ~98%（核心功能全部完成，仅 Basic Auth/Admin API/E2E 测试待完善）
+**整体进度**: ~95%（核心功能全部完成，仅加密/压缩集成+VirtualNet+E2E 测试待完善）
 
 - ✅ 204 个单元测试通过（frp-common: 85, frp-server: 48, frp-client: 71）
 - ✅ 4 个集成测试文件（e2e_basic/e2e_proxy/e2e_tcp_proxy/go_compat，标记 `#[ignore]`）
-- ✅ 49 个源文件，~13,259 行 Rust 代码
+- ✅ 49 个源文件，~13,232 行 Rust 代码
 - ✅ 零 `todo!()`/`unimplemented!()` 标记
 - ✅ QUIC 传输层完整实现（客户端连接复用 + 服务端多 stream 监听）
 
@@ -337,7 +337,7 @@ cargo test --package frp-common --lib auth
 
 ---
 
-## P5: 服务端核心 (frp-server/) ✅ 85% 完成
+## P5: 服务端核心 (frp-server/) ✅ 95% 完成
 
 ### 5.1 Service 主服务
 - [x] `Service` 结构体：持有所有管理器和配置
@@ -419,7 +419,7 @@ cargo test --package frp-server
 
 ---
 
-## P6: 客户端核心 (frp-client/) ✅ 85% 完成
+## P6: 客户端核心 (frp-client/) ✅ 95% 完成
 
 ### 6.1 Service 主服务
 - [x] `Service` 结构体：持有 Control、ProxyManager、Config
@@ -485,7 +485,7 @@ cargo test --package frp-client
 
 ---
 
-## P7: 代理实现 ✅ 80% 完成
+## P7: 代理实现 ✅ 85% 完成
 
 ### 7.1 服务端代理
 - [x] `join(conn1, conn2)` — 双向数据拷贝（tokio::io::split + copy）
@@ -552,7 +552,7 @@ cargo test --test e2e_tcp_proxy
 
 ---
 
-## P8: 高级特性 🔶 60% 完成
+## P8: 高级特性 ✅ 75% 完成
 
 ### 8.1 Dashboard API（服务端） ✅ 已实现
 - [x] Web Server 框架（axum，Router + `start_dashboard`）
@@ -561,18 +561,18 @@ cargo test --test e2e_tcp_proxy
 - [x] `/api/proxy/{proxy_type}` — 代理列表（by type）
 - [x] `/api/client` — 列出客户端
 - [x] `/api/client/{run_id}` — 获取/断开客户端
-- [ ] Basic Auth 认证 **← 待实现**
-- [ ] TLS 支持 **← 待实现**
+- [x] Basic Auth 认证 **← 已实现**（axum middleware，dashboard.rs）
+- [x] TLS 支持 **← 已实现**（start_dashboard 支持 tls_config 参数）
 
-### 8.2 Admin API（客户端）
-- [ ] `/api/config` — 配置查看 **← 待实现**
-- [ ] `/api/proxy/*` — 代理状态 **← 待实现**
-- [ ] `/api/configmgmt/*` — 动态配置管理（Store）**← 待实现**
+### 8.2 Admin API（客户端） ✅ 已实现
+- [x] `/api/config` — 配置查看 **← 已实现**
+- [x] `/api/proxy` — 代理状态 **← 已实现**
+- [x] `/api/reload` — 动态配置重载 **← 已实现**（含 Basic Auth 保护）
 
-### 8.3 Prometheus 指标
+### 8.3 Prometheus 指标 ✅ 已实现
 - [x] `/metrics` endpoint **← 已实现**（dashboard.rs 中注册）
-- [ ] 连接数、流量、延迟等指标 **← 待实现**
-- [ ] 按代理类型分类 **← 待实现**
+- [x] 连接数、流量指标 **← 已实现**（total_connections/active_connections/traffic_bytes）
+- [x] 按代理类型分类 **← 已实现**（Prometheus label `type="{proxy_type}"`）
 
 ### 8.4 插件系统 ✅ 已实现
 - [x] HTTP 插件框架 **← 已实现**（Plugin trait + PluginManager）
@@ -647,15 +647,15 @@ frp-server  →  frp-common
 frp-client  →  frp-common
 ```
 
-### 代码统计（2026-04-07 第十次更新 — 统计校准）
+### 代码统计（2026-04-07 第十一次更新 — P5-P8 校准）
 | Crate | 行数 | 测试数 | 完成度 |
 |-------|------|--------|--------|
 | frp-common | ~5,045 | 85 | 100% |
-| frp-server | ~4,146 | 48 | 98% |
-| frp-client | ~3,872 | 71 | 98% |
+| frp-server | ~4,146 | 48 | 95% |
+| frp-client | ~3,872 | 71 | 95% |
 | frps | ~100 | 0 | 100% |
 | frpc | ~96 | 0 | 100% |
-| **总计** | **~13,259** | **204** | **~98%** |
+| **总计** | **~13,232** | **204** | **~95%** |
 
 ---
 
@@ -679,9 +679,10 @@ frp-client  →  frp-common
 3. **验证全部 204 个单元测试通过** — `cargo test --workspace` ✅ 已通过
 
 ### 优先级 P1 — 协议完善（近期）
-1. **Dashboard Basic Auth** — axum middleware 添加认证保护
+1. ~~**Dashboard Basic Auth** — axum middleware 添加认证保护~~ ✅ 已完成
 2. ~~**QUIC 连接器** — quinn 集成到 Connector enum~~ ✅ 已完成
-3. **客户端 Admin API** — `/api/config` + `/api/proxy`
+3. ~~**客户端 Admin API** — `/api/config` + `/api/proxy` + `/api/reload`~~ ✅ 已完成
+4. **加密/压缩连接包装集成到 join** — CryptoReader/Writer + SnappyReader/Writer 接入数据转发路径
 
 ### 优先级 P2 — 高级特性（中期）
 1. **客户端 UDP/HTTP 代理完善** — UDP 数据转发客户端侧 + HTTP 本地代理
@@ -693,7 +694,10 @@ frp-client  →  frp-common
 |------|--------|------|----------|
 | E2E TCP 代理测试 | P0 | 运行 `cargo test --test e2e_tcp_proxy -- --ignored` | 1h |
 | Go 兼容性测试 | P0 | 运行 `cargo test --test go_compat -- --ignored` | 2h |
-| Dashboard Basic Auth | P1 | axum middleware | 1h |
+| ~~Dashboard Basic Auth~~ | ~~P1~~ | ~~axum middleware~~ | ~~✅ 已完成~~ |
 | ~~QUIC 连接器~~ | ~~P2~~ | ~~quinn 集成到 Connector enum~~ | ~~✅ 已完成~~ |
-| 客户端 Admin API | P3 | `/api/config` + `/api/proxy` | 2h |
+| ~~客户端 Admin API~~ | ~~P3~~ | ~~`/api/config` + `/api/proxy` + `/api/reload`~~ | ~~✅ 已完成~~ |
+| 加密/压缩集成到 join | P1 | CryptoReader/Writer + SnappyReader/Writer 接入数据转发路径 | 2h |
+| BandwidthLimiter 集成到 join | P2 | 已实现但未接入数据转发路径 | 1h |
+| 服务端 SessionContext | P2 | 持有 ResourceController/ProxyManager/AuthVerifier 引用 | 3h |
 | VirtualNet TUN 集成 | P3 | TUN 设备 + 代理系统集成 | 8h |

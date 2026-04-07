@@ -260,6 +260,21 @@ impl ServerConfig {
             self.web_server.addr = "0.0.0.0".into();
         }
     }
+
+    /// Validate the server configuration.
+    ///
+    /// # Errors
+    /// Returns error if configuration contains unsupported options.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.kcp_bind_port > 0 {
+            anyhow::bail!(
+                "KCP protocol (kcp_bind_port={}) is not yet supported in frp-rs. \
+                 Use TCP, TLS, or QUIC instead.",
+                self.kcp_bind_port
+            );
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

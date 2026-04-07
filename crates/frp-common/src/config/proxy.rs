@@ -211,7 +211,7 @@ impl Default for ProxyConfig {
 // PluginConfig — client plugin options
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PluginConfig {
     pub r#type: String,
     #[serde(default)]
@@ -240,4 +240,30 @@ pub struct PluginConfig {
     pub request_headers: HeaderOperations,
     #[serde(default)]
     pub destination_ip: String,
+}
+
+impl ProxyConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(ref plugin) = self.plugin {
+            plugin.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl PluginConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        match self.r#type.as_str() {
+            "static_file" | "http_proxy" | "socks5" => Ok(()),
+            "unix_domain_socket" | "http2https" | "https2http" | "https2https" | "http2http"
+            | "tls2raw" | "virtual_net" => {
+                tracing::warn!(
+                    plugin_type = %self.r#type,
+                    "Plugin type is defined but NOT YET IMPLEMENTED - configuration will be accepted but plugin will not work"
+                );
+                Ok(())
+            }
+            _ => Err(anyhow::anyhow!("unsupported plugin type: {}", self.r#type)),
+        }
+    }
 }

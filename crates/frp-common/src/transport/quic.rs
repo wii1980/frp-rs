@@ -75,6 +75,7 @@ impl AsyncWrite for QuicBiStream {
 // quinn::Connection is Send, and we only store owned handles to a single connection.
 unsafe impl Send for QuicBiStream {}
 
+#[derive(Debug)]
 pub struct QuicConnector {
     name: String,
     server_addr: String,
@@ -88,6 +89,7 @@ pub struct QuicConnector {
     state: Arc<TokioMutex<QuicConnectorState>>,
 }
 
+#[derive(Debug)]
 struct QuicConnectorState {
     connection: Option<quinn::Connection>,
     endpoint: Option<quinn::Endpoint>,

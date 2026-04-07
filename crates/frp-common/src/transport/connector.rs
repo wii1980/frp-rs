@@ -11,6 +11,7 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 
 /// Enum-based connector for different transport protocols.
+#[derive(Debug)]
 pub enum Connector {
     Tcp(TcpConnector),
     Tls(TlsConnector),
@@ -49,6 +50,7 @@ impl Connector {
 }
 
 /// TCP connector implementation.
+#[derive(Debug)]
 pub struct TcpConnector {
     name: String,
 }
@@ -83,6 +85,7 @@ impl TcpConnector {
 }
 
 /// TLS connector implementation.
+#[derive(Debug)]
 pub struct TlsConnector {
     name: String,
     server_name: String,
@@ -165,6 +168,10 @@ impl ConnectorFactory {
                 None,
                 crate::config::common::QuicOptions::default(),
             ))),
+            "kcp" => Err(anyhow::anyhow!(
+                "KCP protocol is not yet supported in frp-rs. \
+                 Supported protocols: tcp, tls, quic"
+            )),
             _ => Err(anyhow::anyhow!("unsupported protocol: {protocol}")),
         }
     }
@@ -234,5 +241,14 @@ mod tests {
     fn test_connector_factory_quic() {
         let connector = ConnectorFactory::create("quic").unwrap();
         assert_eq!(connector.name(), "quic");
+    }
+
+    #[test]
+    fn test_connector_factory_rejects_kcp() {
+        let result = ConnectorFactory::create("kcp");
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("KCP"));
+        assert!(err.contains("not yet supported"));
     }
 }

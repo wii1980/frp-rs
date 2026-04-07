@@ -386,3 +386,91 @@ custom_domains = ["api.example.com"]
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_server_config_validate_ok_without_kcp() {
+    let cfg = server::ServerConfig::default();
+    assert_eq!(cfg.kcp_bind_port, 0);
+    cfg.validate().expect("validate should pass without kcp");
+}
+
+#[test]
+fn test_server_config_validate_rejects_kcp() {
+    let cfg = {
+        let mut cfg = server::ServerConfig::default();
+        cfg.kcp_bind_port = 7000;
+        cfg
+    };
+    let result = cfg.validate();
+    assert!(result.is_err());
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("KCP"));
+    assert!(err.contains("not yet supported"));
+}
+
+#[test]
+fn test_plugin_config_validate_supported_types() {
+    let supported = [
+        "static_file",
+        "http_proxy",
+        "socks5",
+        "unix_domain_socket",
+        "http2https",
+        "https2http",
+        "https2https",
+        "http2http",
+        "tls2raw",
+        "virtual_net",
+    ];
+
+    for plugin_type in supported {
+        let cfg = proxy::PluginConfig {
+            r#type: plugin_type.to_string(),
+            ..Default::default()
+        };
+        cfg.validate()
+            .expect(format!("should accept {}", plugin_type).as_str());
+    }
+}
+
+#[test]
+fn test_plugin_config_validate_unsupported_type() {
+    let cfg = proxy::PluginConfig {
+        r#type: "unknown_plugin".to_string(),
+        ..Default::default()
+    };
+    let result = cfg.validate();
+    assert!(result.is_err());
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("unsupported plugin type"));
+}
+
+#[test]
+fn test_proxy_config_validate_with_plugin() {
+    let cfg = proxy::ProxyConfig {
+        name: "test_proxy".to_string(),
+        r#type: "tcp".to_string(),
+        plugin: Some(proxy::PluginConfig {
+            r#type: "static_file".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    cfg.validate()
+        .expect("validate should pass with valid plugin");
+}
+
+#[test]
+fn test_proxy_config_validate_with_unsupported_plugin() {
+    let cfg = proxy::ProxyConfig {
+        name: "test_proxy".to_string(),
+        r#type: "tcp".to_string(),
+        plugin: Some(proxy::PluginConfig {
+            r#type: "fake_plugin".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let result = cfg.validate();
+    assert!(result.is_err());
+}
