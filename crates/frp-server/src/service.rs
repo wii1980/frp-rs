@@ -7,6 +7,7 @@ use frp_common::config::common::{AuthMethod, PortsRange};
 use frp_common::auth;
 use frp_common::msg;
 use frp_common::transport::tls as tls_transport;
+use frp_common::transport::QuicListener;
 use crate::control_manager::ControlManager;
 use crate::port_manager::PortManager;
 use crate::proxy_registry::ProxyRegistry;
@@ -120,6 +121,66 @@ impl Service {
             tracing::info!(port = port, "websocket (tcpmux) proxy listening");
         }
 
+        // Start QUIC listener if configured
+        if self.cfg.quic_bind_port > 0 {
+            let bind_addr = self.cfg.bind_addr.clone();
+            let quic_port = self.cfg.quic_bind_port;
+            let cert_path = if self.cfg.transport.tls.inner.cert_file.is_empty() {
+                None
+            } else {
+                Some(self.cfg.transport.tls.inner.cert_file.as_str())
+            };
+            let key_path = if self.cfg.transport.tls.inner.key_file.is_empty() {
+                None
+            } else {
+                Some(self.cfg.transport.tls.inner.key_file.as_str())
+            };
+            let ca_path = if self.cfg.transport.tls.inner.trusted_ca_file.is_empty() {
+                None
+            } else {
+                Some(self.cfg.transport.tls.inner.trusted_ca_file.as_str())
+            };
+            let quic_options = &self.cfg.transport.quic;
+
+            match QuicListener::new(
+                &format!("{bind_addr}:{quic_port}"),
+                "localhost",
+                cert_path,
+                key_path,
+                ca_path,
+                quic_options,
+            ) {
+                Ok(listener) => {
+                    let quic_addr = listener.local_addr();
+                    tracing::info!(addr = %quic_addr, "frps QUIC listener started");
+
+                    let cm = self.control_manager.clone();
+                    let pm = self.port_manager.clone();
+                    let pr = self.proxy_registry.clone();
+                    let auth_method = self.cfg.auth.method.clone();
+                    let additional_scopes = self.cfg.auth.additional_scopes.clone();
+                    let token = self.cfg.auth.token.clone();
+                    let mut quic_shutdown_rx = self.shutdown_tx.subscribe();
+
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            result = run_quic_listener(listener, cm, pm, pr, auth_method, additional_scopes, token) => {
+                                if let Err(e) = result {
+                                    tracing::error!(error = %e, "QUIC listener error");
+                                }
+                            }
+                            _ = quic_shutdown_rx.recv() => {
+                                tracing::info!("QUIC listener shutting down");
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to start QUIC listener");
+                }
+            }
+        }
+
         loop {
             tokio::select! {
                 result = listener.accept() => {
@@ -171,7 +232,6 @@ impl Service {
     }
 }
 
-/// Handle a control connection with full message loop.
 async fn handle_control_connection(
     mut stream: tokio::net::TcpStream,
     cm: Arc<ControlManager>,
@@ -180,7 +240,6 @@ async fn handle_control_connection(
     verifier: Arc<dyn auth::Verifier + Send + Sync>,
     disable_custom_tls_first_byte: bool,
 ) -> anyhow::Result<()> {
-    // Handle custom TLS first byte detection if enabled
     if !disable_custom_tls_first_byte {
         match tls_transport::peek_tls_first_byte(&mut stream).await {
             Ok(true) => {
@@ -198,11 +257,24 @@ async fn handle_control_connection(
         }
     }
 
+    handle_generic_control_connection(stream, cm, pm, pr, verifier).await
+}
+
+/// Handle a generic control connection with full message loop (for both TCP and QUIC).
+async fn handle_generic_control_connection<S>(
+    stream: S,
+    cm: Arc<ControlManager>,
+    pm: Arc<PortManager>,
+    pr: Arc<ProxyRegistry>,
+    verifier: Arc<dyn auth::Verifier + Send + Sync>,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let (reader, writer) = tokio::io::split(stream);
     let mut reader = tokio::io::BufReader::new(reader);
     let mut writer = tokio::io::BufWriter::new(writer);
 
-    // First message must be Login
     let (msg_type, payload) = msg::read_raw(&mut reader).await?;
     if msg_type != msg::TYPE_LOGIN {
         anyhow::bail!("expected Login message, got type {msg_type:#x}");
@@ -210,7 +282,6 @@ async fn handle_control_connection(
 
     let login: msg::Login = serde_json::from_slice(&payload)?;
     
-    // Verify login authentication
     if let Err(e) = verifier.verify_login(&login) {
         let resp = msg::LoginResp {
             version: Some("0.1.0".into()),
@@ -228,16 +299,13 @@ async fn handle_control_connection(
         "login received and verified"
     );
 
-    // Generate run_id and create control
     let run_id = uuid::Uuid::new_v4().to_string();
     let mut control = crate::control::Control::new(login.clone());
     control.run_id = run_id.clone();
 
-    // Register control
     cm.add(control);
     tracing::info!(run_id = %run_id, "control registered");
 
-    // Send LoginResp
     let resp = msg::LoginResp {
         version: Some("0.1.0".into()),
         run_id: Some(run_id.clone()),
@@ -245,14 +313,47 @@ async fn handle_control_connection(
     };
     msg::write_msg(&mut writer, msg::TYPE_LOGIN_RESP, &resp).await?;
 
-    // Message loop
     let result = message_loop(&mut reader, &mut writer, &run_id, &cm, &pm, &pr, &verifier).await;
 
-    // Cleanup: deregister control
     cm.del(&run_id);
     tracing::info!(run_id = %run_id, "control deregistered");
 
     result
+}
+
+/// Run QUIC listener - accepts connections and streams.
+async fn run_quic_listener(
+    listener: QuicListener,
+    cm: Arc<ControlManager>,
+    pm: Arc<PortManager>,
+    pr: Arc<ProxyRegistry>,
+    auth_method: AuthMethod,
+    additional_scopes: Vec<frp_common::config::common::AuthScope>,
+    token: String,
+) -> anyhow::Result<()> {
+    loop {
+        let stream = match listener.accept().await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(error = %e, "QUIC accept error");
+                continue;
+            }
+        };
+
+        let cm = cm.clone();
+        let pm = pm.clone();
+        let pr = pr.clone();
+        let verifier: Arc<dyn auth::Verifier + Send + Sync> = match auth_method {
+            AuthMethod::Token => Arc::new(auth::TokenAuth::new(additional_scopes.clone(), token.clone())),
+            AuthMethod::Oidc => Arc::new(auth::AlwaysPass),
+        };
+
+        tokio::spawn(async move {
+            if let Err(e) = handle_generic_control_connection(stream, cm, pm, pr, verifier).await {
+                tracing::error!(error = %e, "QUIC stream connection error");
+            }
+        });
+    }
 }
 
 /// Main message loop after successful login.

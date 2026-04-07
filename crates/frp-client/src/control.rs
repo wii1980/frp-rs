@@ -5,6 +5,8 @@ use frp_common::auth;
 use frp_common::config::client::ClientCommonConfig;
 use frp_common::config::common::AuthMethod;
 use frp_common::msg;
+use frp_common::transport::Connector;
+use frp_common::transport::connector::AsyncStream;
 use crate::event::{Event, EventSender};
 use crate::proxy_manager::ProxyManager;
 use crate::proxy_wrapper::ProxyWrapper;
@@ -16,6 +18,7 @@ pub struct Control {
     proxy_manager: Arc<RwLock<ProxyManager>>,
     heartbeat_interval: std::time::Duration,
     event_sender: Option<EventSender>,
+    connector: Connector,
 }
 
 impl Control {
@@ -23,6 +26,7 @@ impl Control {
     pub fn new(
         config: ClientCommonConfig,
         proxy_manager: Arc<RwLock<ProxyManager>>,
+        connector: Connector,
     ) -> Self {
         let setter: Arc<dyn auth::Setter + Send + Sync> = match config.auth.method {
             AuthMethod::Token => Arc::new(auth::TokenAuth::new(
@@ -45,11 +49,18 @@ impl Control {
             proxy_manager,
             heartbeat_interval,
             event_sender: None,
+            connector,
         }
     }
 
     pub fn set_event_sender(&mut self, sender: EventSender) {
         self.event_sender = Some(sender);
+    }
+
+    /// Connect to the frp server using the configured transport protocol.
+    async fn connect_to_server(&self) -> anyhow::Result<Box<dyn AsyncStream>> {
+        let addr = format!("{}:{}", self.config.server_addr, self.config.server_port);
+        self.connector.connect(&addr).await
     }
 
     fn emit_event(&self, event: Event) {
@@ -63,8 +74,7 @@ impl Control {
     /// # Errors
     /// Returns error if connection or login fails.
     pub async fn login(&mut self) -> anyhow::Result<()> {
-        let addr = format!("{}:{}", self.config.server_addr, self.config.server_port);
-        let stream = TcpStream::connect(&addr).await?;
+        let stream = self.connect_to_server().await?;
 
         let (reader, writer) = tokio::io::split(stream);
         let mut reader = tokio::io::BufReader::new(reader);
@@ -201,8 +211,7 @@ impl Control {
         self.login().await?;
         self.emit_event(Event::connection_restored());
 
-        let addr = format!("{}:{}", self.config.server_addr, self.config.server_port);
-        let stream = TcpStream::connect(&addr).await?;
+        let stream = self.connect_to_server().await?;
         let (reader, writer) = tokio::io::split(stream);
         let mut reader = tokio::io::BufReader::new(reader);
         let mut writer = tokio::io::BufWriter::new(writer);
@@ -269,8 +278,7 @@ impl Control {
     async fn initiate_work_conn(&self) -> anyhow::Result<()> {
         tracing::info!("initiating work connection");
 
-        let addr = format!("{}:{}", self.config.server_addr, self.config.server_port);
-        let stream = TcpStream::connect(&addr).await?;
+        let stream = self.connect_to_server().await?;
 
         let (mut reader, mut writer) = tokio::io::split(stream);
 
@@ -386,12 +394,14 @@ impl Control {
 mod tests {
     use super::*;
     use frp_common::config::client::ClientCommonConfig;
+    use frp_common::transport::ConnectorFactory;
     use tokio::sync::RwLock;
 
     fn test_control_with_proxy_manager() -> Control {
         let config = ClientCommonConfig::default();
         let proxy_manager = Arc::new(RwLock::new(ProxyManager::new()));
-        Control::new(config, proxy_manager)
+        let connector = ConnectorFactory::create("tcp").unwrap();
+        Control::new(config, proxy_manager, connector)
     }
 
     #[test]
@@ -411,7 +421,8 @@ mod tests {
             ..Default::default()
         };
         let proxy_manager = Arc::new(RwLock::new(ProxyManager::new()));
-        let control = Control::new(config, proxy_manager);
+        let connector = ConnectorFactory::create("tcp").unwrap();
+        let control = Control::new(config, proxy_manager, connector);
 
         let mut writer = Vec::new();
         control.send_ping(&mut writer).await.unwrap();
@@ -426,7 +437,8 @@ mod tests {
     async fn test_control_new_proxy() {
         let proxy_manager = Arc::new(RwLock::new(ProxyManager::new()));
         let config = ClientCommonConfig::default();
-        let control = Control::new(config, proxy_manager);
+        let connector = ConnectorFactory::create("tcp").unwrap();
+        let control = Control::new(config, proxy_manager, connector);
 
         let proxy = frp_common::config::proxy::ProxyConfig {
             name: "test-proxy".into(),
@@ -520,7 +532,8 @@ mod tests {
             ..Default::default()
         };
         let proxy_manager = Arc::new(RwLock::new(ProxyManager::new()));
-        let control = Control::new(config, proxy_manager);
+        let connector = ConnectorFactory::create("tcp").unwrap();
+        let control = Control::new(config, proxy_manager, connector);
 
         assert_eq!(control.heartbeat_interval, std::time::Duration::from_secs(10));
     }
@@ -529,7 +542,8 @@ mod tests {
     async fn test_control_heartbeat_interval_default() {
         let config = ClientCommonConfig::default();
         let proxy_manager = Arc::new(RwLock::new(ProxyManager::new()));
-        let control = Control::new(config, proxy_manager);
+        let connector = ConnectorFactory::create("tcp").unwrap();
+        let control = Control::new(config, proxy_manager, connector);
 
         assert_eq!(control.heartbeat_interval, std::time::Duration::from_secs(30));
     }
@@ -543,7 +557,8 @@ mod tests {
     fn test_control_event_sender_default() {
         let config = ClientCommonConfig::default();
         let proxy_manager = Arc::new(RwLock::new(ProxyManager::new()));
-        let control = Control::new(config, proxy_manager);
+        let connector = ConnectorFactory::create("tcp").unwrap();
+        let control = Control::new(config, proxy_manager, connector);
 
         assert!(control.event_sender.is_none());
     }
@@ -552,7 +567,8 @@ mod tests {
     async fn test_control_set_event_sender() {
         let config = ClientCommonConfig::default();
         let proxy_manager = Arc::new(RwLock::new(ProxyManager::new()));
-        let mut control = Control::new(config, proxy_manager);
+        let connector = ConnectorFactory::create("tcp").unwrap();
+        let mut control = Control::new(config, proxy_manager, connector);
 
         let (sender, _receiver) = crate::event::channel();
         let sender: crate::event::EventSender = sender.into();

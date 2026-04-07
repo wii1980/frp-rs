@@ -3,6 +3,8 @@ use tokio::net::TcpStream;
 use tokio::io::{AsyncRead, AsyncWrite};
 use anyhow::Result;
 
+use super::quic::QuicConnector;
+
 /// Trait alias for async read + write streams.
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 
@@ -12,6 +14,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 pub enum Connector {
     Tcp(TcpConnector),
     Tls(TlsConnector),
+    Quic(QuicConnector),
 }
 
 impl Connector {
@@ -23,6 +26,7 @@ impl Connector {
         match self {
             Connector::Tcp(connector) => connector.connect(addr).await,
             Connector::Tls(connector) => connector.connect(addr).await,
+            Connector::Quic(connector) => connector.connect(addr).await,
         }
     }
 
@@ -31,6 +35,15 @@ impl Connector {
         match self {
             Connector::Tcp(connector) => connector.name(),
             Connector::Tls(connector) => connector.name(),
+            Connector::Quic(connector) => connector.name(),
+        }
+    }
+
+    /// Close the connector and release resources.
+    pub async fn close(&self) {
+        match self {
+            Connector::Tcp(_) | Connector::Tls(_) => {},
+            Connector::Quic(connector) => connector.close().await,
         }
     }
 }
@@ -142,6 +155,16 @@ impl ConnectorFactory {
                     None,
                 )))
             }
+            "quic" => Ok(Connector::Quic(QuicConnector::new(
+                "localhost".into(),
+                0,
+                "localhost".into(),
+                false,
+                None,
+                None,
+                None,
+                crate::config::common::QuicOptions::default(),
+            ))),
             _ => Err(anyhow::anyhow!("unsupported protocol: {protocol}")),
         }
     }
@@ -154,6 +177,29 @@ impl ConnectorFactory {
         ca_path: Option<String>,
     ) -> Connector {
         Connector::Tls(TlsConnector::new(server_name, cert_path, key_path, ca_path))
+    }
+
+    #[must_use]
+    pub fn create_quic(
+        server_addr: String,
+        server_port: u16,
+        server_name: String,
+        cert_path: Option<String>,
+        key_path: Option<String>,
+        ca_path: Option<String>,
+        tls_enable: bool,
+        quic_options: crate::config::common::QuicOptions,
+    ) -> Connector {
+        Connector::Quic(QuicConnector::new(
+            server_addr,
+            server_port,
+            server_name,
+            tls_enable,
+            cert_path,
+            key_path,
+            ca_path,
+            quic_options,
+        ))
     }
 }
 
@@ -181,6 +227,12 @@ mod tests {
 
     #[test]
     fn test_connector_factory_unsupported() {
-        assert!(ConnectorFactory::create("quic").is_err());
+        assert!(ConnectorFactory::create("unknown").is_err());
+    }
+
+    #[test]
+    fn test_connector_factory_quic() {
+        let connector = ConnectorFactory::create("quic").unwrap();
+        assert_eq!(connector.name(), "quic");
     }
 }
