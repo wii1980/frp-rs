@@ -71,6 +71,8 @@ impl AsyncWrite for QuicBiStream {
     }
 }
 
+// SAFETY: quinn::SendStream and quinn::RecvStream are Send when the underlying connection is Send.
+// quinn::Connection is Send, and we only store owned handles to a single connection.
 unsafe impl Send for QuicBiStream {}
 
 pub struct QuicConnector {
@@ -257,6 +259,10 @@ impl QuicListener {
         }
     }
 
+    /// Returns the local address the endpoint is bound to.
+    ///
+    /// # Panics
+    /// Panics if the endpoint is not bound.
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.endpoint.local_addr().expect("endpoint should be bound")
@@ -383,60 +389,6 @@ fn load_key(path: Option<&str>) -> Result<rustls::pki_types::PrivateKeyDer<'stat
     rustls_pemfile::private_key(&mut data.as_slice())
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "no private key found".to_string())
-}
-
-mod danger {
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use rustls::{DigitallySignedStruct, SignatureScheme};
-
-    #[derive(Debug)]
-    pub struct SkipServerVerification;
-
-    impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp_response: &[u8],
-            _now: UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer<'_>,
-            _dss: &DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer<'_>,
-            _dss: &DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![
-                SignatureScheme::RSA_PKCS1_SHA256,
-                SignatureScheme::RSA_PKCS1_SHA384,
-                SignatureScheme::RSA_PKCS1_SHA512,
-                SignatureScheme::ECDSA_NISTP256_SHA256,
-                SignatureScheme::ECDSA_NISTP384_SHA384,
-                SignatureScheme::ECDSA_NISTP521_SHA512,
-                SignatureScheme::RSA_PSS_SHA256,
-                SignatureScheme::RSA_PSS_SHA384,
-                SignatureScheme::RSA_PSS_SHA512,
-                SignatureScheme::ED25519,
-            ]
-        }
-    }
 }
 
 #[cfg(test)]

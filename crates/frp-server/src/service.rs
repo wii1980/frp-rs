@@ -85,151 +85,11 @@ impl Service {
 
         tracing::info!(addr = %addr, "frps listening");
 
-        // Start vhost HTTP listener if configured
-        if self.cfg.vhost_http_port > 0 {
-            let http_routes = self.proxy_registry.get_http_routes();
-            let port = self.cfg.vhost_http_port;
-            let _http_shutdown_rx = self.shutdown_tx.subscribe();
-
-            tokio::spawn(async move {
-                if let Err(e) = run_vhost_http_listener(port, http_routes).await {
-                    tracing::error!(port = port, error = %e, "vhost http listener error");
-                }
-            });
-
-            tracing::info!(port = port, "vhost http proxy listening");
-        }
-
-        // Start vhost HTTPS listener if configured
-        if self.cfg.vhost_https_port > 0 {
-            let http_routes = self.proxy_registry.get_http_routes();
-            let port = self.cfg.vhost_https_port;
-            let tls_cert_file = self.cfg.transport.tls.inner.cert_file.clone();
-            let tls_key_file = self.cfg.transport.tls.inner.key_file.clone();
-            let tls_ca_file = self.cfg.transport.tls.inner.trusted_ca_file.clone();
-
-            tokio::spawn(async move {
-                if let Err(e) = run_vhost_https_listener(port, http_routes, tls_cert_file, tls_key_file, tls_ca_file).await {
-                    tracing::error!(port = port, error = %e, "vhost https listener error");
-                }
-            });
-
-            tracing::info!(port = port, "vhost https proxy listening");
-        }
-
-        // Start WebSocket (tcpmux_http_connect) listener if configured
-        if self.cfg.tcpmux_http_connect_port > 0 {
-            let http_routes = self.proxy_registry.get_http_routes();
-            let port = self.cfg.tcpmux_http_connect_port;
-            let _ws_shutdown_rx = self.shutdown_tx.subscribe();
-
-            tokio::spawn(async move {
-                if let Err(e) = run_websocket_listener(port, http_routes).await {
-                    tracing::error!(port = port, error = %e, "websocket listener error");
-                }
-            });
-
-            tracing::info!(port = port, "websocket (tcpmux) proxy listening");
-        }
-
-        // Start QUIC listener if configured
-        if self.cfg.quic_bind_port > 0 {
-            let bind_addr = self.cfg.bind_addr.clone();
-            let quic_port = self.cfg.quic_bind_port;
-            let cert_path = if self.cfg.transport.tls.inner.cert_file.is_empty() {
-                None
-            } else {
-                Some(self.cfg.transport.tls.inner.cert_file.as_str())
-            };
-            let key_path = if self.cfg.transport.tls.inner.key_file.is_empty() {
-                None
-            } else {
-                Some(self.cfg.transport.tls.inner.key_file.as_str())
-            };
-            let ca_path = if self.cfg.transport.tls.inner.trusted_ca_file.is_empty() {
-                None
-            } else {
-                Some(self.cfg.transport.tls.inner.trusted_ca_file.as_str())
-            };
-            let quic_options = &self.cfg.transport.quic;
-
-            match QuicListener::new(
-                &format!("{bind_addr}:{quic_port}"),
-                "localhost",
-                cert_path,
-                key_path,
-                ca_path,
-                quic_options,
-            ) {
-                Ok(listener) => {
-                    let quic_addr = listener.local_addr();
-                    tracing::info!(addr = %quic_addr, "frps QUIC listener started");
-
-                    let cm = self.control_manager.clone();
-                    let pm = self.port_manager.clone();
-                    let pr = self.proxy_registry.clone();
-                    let nat_hole = self.nat_hole.clone();
-                    let auth_method = self.cfg.auth.method.clone();
-                    let additional_scopes = self.cfg.auth.additional_scopes.clone();
-                    let token = self.cfg.auth.token.clone();
-                    let mut quic_shutdown_rx = self.shutdown_tx.subscribe();
-
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            result = run_quic_listener(listener, cm, pm, pr, auth_method, additional_scopes, token, nat_hole) => {
-                                if let Err(e) = result {
-                                    tracing::error!(error = %e, "QUIC listener error");
-                                }
-                            }
-                            _ = quic_shutdown_rx.recv() => {
-                                tracing::info!("QUIC listener shutting down");
-                            }
-                        }
-                    });
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to start QUIC listener");
-                }
-            }
-        }
-
-        // Start dashboard if configured
-        if self.cfg.web_server.port > 0 {
-            let dashboard_addr = format!(
-                "{}:{}",
-                if self.cfg.web_server.addr.is_empty() {
-                    "0.0.0.0"
-                } else {
-                    &self.cfg.web_server.addr
-                },
-                self.cfg.web_server.port
-            );
-            let dashboard_socket_addr: std::net::SocketAddr = dashboard_addr.parse()?;
-            let registry = self.proxy_registry.clone();
-            let control_manager = self.control_manager.clone();
-            let bind_port = self.cfg.bind_port;
-            let username = self.cfg.web_server.user.clone();
-            let password = self.cfg.web_server.password.clone();
-            let tls_config = self.cfg.web_server.tls.clone();
-
-            tokio::spawn(async move {
-                if let Err(e) = crate::dashboard::start_dashboard(
-                    dashboard_socket_addr,
-                    registry,
-                    control_manager,
-                    bind_port,
-                    username,
-                    password,
-                    tls_config.as_ref(),
-                )
-                .await
-                {
-                    tracing::error!(error = %e, "dashboard error");
-                }
-            });
-
-            tracing::info!(addr = %dashboard_addr, "dashboard API listening");
-        }
+        self.spawn_vhost_http_listener();
+        self.spawn_vhost_https_listener();
+        self.spawn_websocket_listener();
+        self.spawn_quic_listener();
+        self.spawn_dashboard();
 
         loop {
             tokio::select! {
@@ -280,6 +140,165 @@ impl Service {
 
         tracing::info!("server stopped");
         Ok(())
+    }
+
+    fn spawn_vhost_http_listener(&self) {
+        if self.cfg.vhost_http_port > 0 {
+            let http_routes = self.proxy_registry.get_http_routes();
+            let port = self.cfg.vhost_http_port;
+
+            tokio::spawn(async move {
+                if let Err(e) = run_vhost_http_listener(port, http_routes).await {
+                    tracing::error!(port = port, error = %e, "vhost http listener error");
+                }
+            });
+
+            tracing::info!(port = port, "vhost http proxy listening");
+        }
+    }
+
+    fn spawn_vhost_https_listener(&self) {
+        if self.cfg.vhost_https_port > 0 {
+            let http_routes = self.proxy_registry.get_http_routes();
+            let port = self.cfg.vhost_https_port;
+            let tls_cert_file = self.cfg.transport.tls.inner.cert_file.clone();
+            let tls_key_file = self.cfg.transport.tls.inner.key_file.clone();
+            let tls_ca_file = self.cfg.transport.tls.inner.trusted_ca_file.clone();
+
+            tokio::spawn(async move {
+                if let Err(e) = run_vhost_https_listener(port, http_routes, tls_cert_file, tls_key_file, tls_ca_file).await {
+                    tracing::error!(port = port, error = %e, "vhost https listener error");
+                }
+            });
+
+            tracing::info!(port = port, "vhost https proxy listening");
+        }
+    }
+
+    fn spawn_websocket_listener(&self) {
+        if self.cfg.tcpmux_http_connect_port > 0 {
+            let http_routes = self.proxy_registry.get_http_routes();
+            let port = self.cfg.tcpmux_http_connect_port;
+
+            tokio::spawn(async move {
+                if let Err(e) = run_websocket_listener(port, http_routes).await {
+                    tracing::error!(port = port, error = %e, "websocket listener error");
+                }
+            });
+
+            tracing::info!(port = port, "websocket (tcpmux) proxy listening");
+        }
+    }
+
+    fn spawn_quic_listener(&self) {
+        if self.cfg.quic_bind_port == 0 {
+            return;
+        }
+
+        let bind_addr = self.cfg.bind_addr.clone();
+        let quic_port = self.cfg.quic_bind_port;
+        let cert_path = if self.cfg.transport.tls.inner.cert_file.is_empty() {
+            None
+        } else {
+            Some(self.cfg.transport.tls.inner.cert_file.as_str())
+        };
+        let key_path = if self.cfg.transport.tls.inner.key_file.is_empty() {
+            None
+        } else {
+            Some(self.cfg.transport.tls.inner.key_file.as_str())
+        };
+        let ca_path = if self.cfg.transport.tls.inner.trusted_ca_file.is_empty() {
+            None
+        } else {
+            Some(self.cfg.transport.tls.inner.trusted_ca_file.as_str())
+        };
+        let quic_options = &self.cfg.transport.quic;
+
+        match QuicListener::new(
+            &format!("{bind_addr}:{quic_port}"),
+            "localhost",
+            cert_path,
+            key_path,
+            ca_path,
+            quic_options,
+        ) {
+            Ok(listener) => {
+                let quic_addr = listener.local_addr();
+                tracing::info!(addr = %quic_addr, "frps QUIC listener started");
+
+                let cm = self.control_manager.clone();
+                let pm = self.port_manager.clone();
+                let pr = self.proxy_registry.clone();
+                let nat_hole = self.nat_hole.clone();
+                let auth_method = self.cfg.auth.method.clone();
+                let additional_scopes = self.cfg.auth.additional_scopes.clone();
+                let token = self.cfg.auth.token.clone();
+                let mut quic_shutdown_rx = self.shutdown_tx.subscribe();
+
+                tokio::spawn(async move {
+                    tokio::select! {
+                        result = run_quic_listener(listener, cm, pm, pr, auth_method, additional_scopes, token, nat_hole) => {
+                            if let Err(e) = result {
+                                tracing::error!(error = %e, "QUIC listener error");
+                            }
+                        }
+                        _ = quic_shutdown_rx.recv() => {
+                            tracing::info!("QUIC listener shutting down");
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to start QUIC listener");
+            }
+        }
+    }
+
+    fn spawn_dashboard(&self) {
+        if self.cfg.web_server.port == 0 {
+            return;
+        }
+
+        let dashboard_addr = format!(
+            "{}:{}",
+            if self.cfg.web_server.addr.is_empty() {
+                "0.0.0.0"
+            } else {
+                &self.cfg.web_server.addr
+            },
+            self.cfg.web_server.port
+        );
+        let dashboard_socket_addr: std::net::SocketAddr = match dashboard_addr.parse() {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::error!(addr = %dashboard_addr, error = %e, "invalid dashboard address");
+                return;
+            }
+        };
+        let registry = self.proxy_registry.clone();
+        let control_manager = self.control_manager.clone();
+        let bind_port = self.cfg.bind_port;
+        let username = self.cfg.web_server.user.clone();
+        let password = self.cfg.web_server.password.clone();
+        let tls_config = self.cfg.web_server.tls.clone();
+
+        tokio::spawn(async move {
+            if let Err(e) = crate::dashboard::start_dashboard(
+                dashboard_socket_addr,
+                registry,
+                control_manager,
+                bind_port,
+                username,
+                password,
+                tls_config.as_ref(),
+            )
+            .await
+            {
+                tracing::error!(error = %e, "dashboard error");
+            }
+        });
+
+        tracing::info!(addr = %dashboard_addr, "dashboard API listening");
     }
 }
 
@@ -1089,7 +1108,7 @@ async fn handle_vhost_https_conn(
         .get_ref()
         .1
         .server_name()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .unwrap_or_default();
 
     tracing::debug!(sni = %server_name, "extracted SNI from HTTPS connection");

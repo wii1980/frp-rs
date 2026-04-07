@@ -24,6 +24,8 @@ pub struct Service {
 }
 
 impl Service {
+    /// # Panics
+    /// Panics if the default TCP connector factory is not registered (should never happen).
     #[must_use]
     pub fn new(cfg: ClientConfig) -> Self {
         let proxy_manager = Arc::new(RwLock::new(ProxyManager::new()));
@@ -274,7 +276,7 @@ impl Service {
                 _ = sighup.recv() => {
                     self.handle_sighup().await;
                 }
-                _ = async { reload_rx.as_mut().unwrap().recv().await } => {
+                () = async { if let Some(rx) = reload_rx.as_mut() { rx.recv().await; } } => {
                     self.handle_sighup().await;
                 }
             }
