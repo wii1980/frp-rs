@@ -315,6 +315,14 @@ impl Control {
             .clone();
         drop(proxy_manager);
 
+        let use_encryption = proxy_config.transport.use_encryption;
+        let use_compression = proxy_config.transport.use_compression;
+        let encryption_token = if use_encryption {
+            Some(self.config.auth.token.as_str())
+        } else {
+            None
+        };
+
         let wrapper = ProxyWrapper::new(proxy_config);
         let local_addr = wrapper.local_addr();
 
@@ -329,7 +337,15 @@ impl Control {
 
         wrapper.connection_opened();
 
-        let result = crate::proxy_wrapper::join_split(reader, writer, local_conn).await;
+        let result = if use_encryption || use_compression {
+            crate::proxy_wrapper::join_split_with_options(
+                reader, writer, local_conn,
+                use_encryption, use_compression,
+                encryption_token,
+            ).await
+        } else {
+            crate::proxy_wrapper::join_split(reader, writer, local_conn).await
+        };
 
         wrapper.connection_closed();
 

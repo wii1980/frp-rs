@@ -19,6 +19,8 @@ pub struct Service {
     visitor_manager: Arc<RwLock<VisitorManager>>,
     event_sender: Option<EventSender>,
     reload_config: Option<ClientConfig>,
+    reload_tx: Option<tokio::sync::mpsc::Sender<()>>,
+    reload_rx: Option<tokio::sync::mpsc::Receiver<()>>,
 }
 
 impl Service {
@@ -37,6 +39,8 @@ impl Service {
         let event_sender: EventSender = event_sender.into();
         control.set_event_sender(event_sender.clone());
 
+        let (reload_tx, reload_rx) = tokio::sync::mpsc::channel::<()>(1);
+
         let service = Self {
             cfg,
             control,
@@ -44,6 +48,8 @@ impl Service {
             visitor_manager,
             event_sender: Some(event_sender),
             reload_config: None,
+            reload_tx: Some(reload_tx),
+            reload_rx: Some(reload_rx),
         };
 
         Service::spawn_event_handler(event_receiver);
@@ -179,6 +185,56 @@ impl Service {
         self.add_proxies().await;
         self.add_visitors().await;
 
+        // Start admin API if configured
+        if self.cfg.common.web_server.port > 0 {
+            let admin_addr = format!(
+                "{}:{}",
+                if self.cfg.common.web_server.addr.is_empty() {
+                    "127.0.0.1"
+                } else {
+                    &self.cfg.common.web_server.addr
+                },
+                self.cfg.common.web_server.port
+            );
+            let admin_socket_addr: std::net::SocketAddr = match admin_addr.parse() {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::error!(addr = %admin_addr, error = %e, "invalid admin address");
+                    return Err(e.into());
+                }
+            };
+            let server_addr = self.cfg.common.server_addr.clone();
+            let server_port = self.cfg.common.server_port;
+            let user = self.cfg.common.user.clone();
+            let client_id = self.cfg.common.client_id.clone();
+            let proxy_manager = self.proxy_manager.clone();
+            let admin_user = self.cfg.common.web_server.user.clone();
+            let admin_pass = self.cfg.common.web_server.password.clone();
+            let reload_tx = self.reload_tx.take().ok_or_else(|| {
+                anyhow::anyhow!("reload channel already taken")
+            })?;
+
+            tokio::spawn(async move {
+                if let Err(e) = crate::admin::start_admin(
+                    admin_socket_addr,
+                    server_addr,
+                    server_port,
+                    user,
+                    client_id,
+                    proxy_manager,
+                    reload_tx,
+                    admin_user,
+                    admin_pass,
+                )
+                .await
+                {
+                    tracing::error!(error = %e, "admin API error");
+                }
+            });
+
+            tracing::info!(addr = %admin_addr, "admin API listening");
+        }
+
         // Start visitors as background tasks
         if !self.cfg.visitors.is_empty() {
             if let Err(e) = self.start_visitors().await {
@@ -199,6 +255,8 @@ impl Service {
 
         let mut sighup = signal(SignalKind::hangup())?;
 
+        let mut reload_rx = self.reload_rx.take();
+
         loop {
             tokio::select! {
                 result = self.control.run_with_reconnect() => {
@@ -214,6 +272,9 @@ impl Service {
                     }
                 }
                 _ = sighup.recv() => {
+                    self.handle_sighup().await;
+                }
+                _ = async { reload_rx.as_mut().unwrap().recv().await } => {
                     self.handle_sighup().await;
                 }
             }

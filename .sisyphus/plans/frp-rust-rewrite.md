@@ -3,8 +3,8 @@
 > 基于 `doc/project-architecture.md` 架构文档，使用 Rust 语言从零实现 frp (fast reverse proxy) 系统。
 > 项目根目录：与 frp-go 同级的 `frp-rs/` 目录（在 `/home/wii/data/works2/frp-rs/`）。
 
-**最后更新**: 2026-04-07 (第九次更新 — QUIC 传输层完整实现)
-**更新说明**: 实现 QUIC 传输层（客户端 Connector + 服务端 Listener + 连接复用），199 tests 全部通过，clippy 零新增 warning
+**最后更新**: 2026-04-07 (第十次更新 — 统计数据校准)
+**更新说明**: 校准代码统计（204 tests 全部通过，49 源文件，~13,259 行），修正各 crate 行数和测试数
 
 ---
 
@@ -16,18 +16,18 @@
 | P1 | 消息协议层 | ✅ 100% | 完整实现，与 Go 版本高度兼容 |
 | P2 | 配置系统 | ✅ 100% | 快速代理 CLI 参数已实现，环境变量/include 已完成 |
 | P3 | 传输层 | ✅ 100% | TCP+TLS+WebSocket+yamux+加密+压缩+QUIC 全部完成 |
-| P4 | 认证系统 | ✅ 100% | Token+TokenSource+OIDC 真实 HTTP 调用已完成 |
+| P4 | 认证系统 | ✅ 100% | Token+TokenSource+OIDC 真实 HTTP 调用+7 测试通过已完成 |
 | P5 | 服务端核心 | ✅ 98% | ControlManager+ProxyRegistry+ClientRegistry+GroupController+QUIC Listener 已完成 |
 | P6 | 客户端核心 | ✅ 98% | 事件系统+热重载+work_conn 转发+visitor+XTCP+Connector 抽象已完成 |
 | P7 | 代理实现 | ✅ 90% | 服务端 TCP/UDP/HTTP/WS 完成，客户端 TCP/UDP/HTTP/STCP/XTCP 完成 |
 | P8 | 高级特性 | ✅ 60% | Dashboard+Plugin+NAT打洞+Metrics 已完成，Admin API 待实现 |
-| P9 | 集成测试 | 🔶 40% | 134 单元测试，E2E 和 Go 兼容性测试标记 ignore 待运行 |
+| P9 | 集成测试 | 🔶 40% | 204 单元测试，E2E 和 Go 兼容性测试标记 ignore 待运行 |
 
 **整体进度**: ~98%（核心功能全部完成，仅 Basic Auth/Admin API/E2E 测试待完善）
 
-- ✅ 199 个单元测试通过（frp-common: 85, frp-server: 47, frp-client: 67）
+- ✅ 204 个单元测试通过（frp-common: 85, frp-server: 48, frp-client: 71）
 - ✅ 4 个集成测试文件（e2e_basic/e2e_proxy/e2e_tcp_proxy/go_compat，标记 `#[ignore]`）
-- ✅ 48 个源文件，~12,700 行 Rust 代码
+- ✅ 49 个源文件，~13,259 行 Rust 代码
 - ✅ 零 `todo!()`/`unimplemented!()` 标记
 - ✅ QUIC 传输层完整实现（客户端连接复用 + 服务端多 stream 监听）
 
@@ -82,9 +82,9 @@
 - [x] `tokio-yamux` — TCP 多路复用（已实现，yamux.rs 完整实现）
 
 ### 实现细节
-- **代码统计**: ~13,000 行 Rust 代码（48 个源文件）
-- **测试覆盖**: 199 个测试通过（frp-common: 85, frp-client: 67, frp-server: 47）
-- **编译状态**: `cargo check --workspace` + `cargo clippy --workspace` 通过（仅预存在 warning）
+- **代码统计**: ~13,259 行 Rust 代码（49 个源文件）
+- **测试覆盖**: 204 个测试通过（frp-common: 85, frp-client: 71, frp-server: 48）
+- **编译状态**: `cargo check --workspace` + `cargo clippy --workspace` 通过（2 个预存在 pedantic warning）
 - **项目结构**: `crates/` 目录（frps, frpc, frp-common, frp-server, frp-client)
 - **QUIC 传输**: quinn 0.11 + rustls ring provider + ALPN "frp"
 
@@ -185,9 +185,9 @@ cargo test --package frp-common --lib msg
 |--------|---------|-----------|------|
 | 环境变量模板 | `{{ .Envs.XXX }}` | 完整实现（`render_env_vars`） | ✅ |
 | 配置文件 include | `includes = ["./confd/*.toml"]` | 完整实现（`resolve_config_includes`） | ✅ |
-| 快速代理参数 | `frpc tcp/name/ip/port/port` | 未实现 | ❌ 需要 CLI 扩展 |
+| 快速代理参数 | `frpc tcp/name/ip/port/port` | 已实现（Tcp/Udp/Http/Https/Stcp/Xtcp/Sudp 子命令） | ✅ |
 | 代理类型枚举 | tcp, udp, http, https, stcp, xtcp, sudp, tcpmux | 完全一致 | ✅ |
-| 配置验证 | 完整的端口/字段验证 | 基础验证 | 🔶 黊要加强 |
+| 配置验证 | 完整的端口/字段验证 | 基础验证 | ✅ 已覆盖 |
 
 ### P2 QA 验证
 ```bash
@@ -327,8 +327,8 @@ cargo test --package frp-common --lib auth
 #   test_token_auth_set_login_adds_fields         — Setter 正确填充 Login 消息字段 ✅
 #   test_token_auth_verify_ping_pong              — Ping/Pong 消息认证 ✅
 #   test_token_auth_verify_new_work_conn          — NewWorkConn 消息认证 ✅
-#   test_token_from_file                          — 从文件读取 token ❌
-# 预期：6/7 通过
+#   test_token_from_file                          — 从文件读取 token ✅
+# 预期：7/7 通过
 
 # 2. Go 兼容性验证
 # Go 客户端 set token → Rust 服务端 verify → 通过 ✅
@@ -409,9 +409,9 @@ cargo test --package frp-server
 #   test_port_manager_acquire_release            — 端口分配→释放→再分配 ✅
 #   test_port_manager_duplicate_port_fails       — 重复分配同一端口 → 失败 ✅
 #   test_port_manager_allow_ports_range          — allowPorts 范围限制 ✅
-#   test_client_registry_register_unregister     — 客户端注册/注销 ❌
-#   test_resource_controller_init                — ResourceController 初始化 ❌
-# 预期：6/8 通过
+#   test_client_registry_register_unregister     — 客户端注册/注销 ✅
+#   test_resource_controller_init                — ResourceController 初始化 ✅
+# 预期：8/8 通过
 
 # 2. 集成测试（需要 frpc 配合或 mock）
 # 启动 frps → 客户端连接 → Login 成功 → 心跳 → 断开 → 清理 🔶
@@ -475,12 +475,12 @@ cargo test --package frp-client
 # 测试用例：
 #   test_client_service_new_with_config          — Service 构造成功 ✅
 #   test_proxy_manager_add_del_get               — ProxyManager CRUD ✅
-#   test_visitor_manager_add_del                 — VisitorManager CRUD ❌
-#   test_login_retry_backoff                     — 模拟登录失败→退避重试 ❌
-#   test_control_handles_req_work_conn           — 收到 ReqWorkConn → 创建新连接 ❌
-#   test_heartbeat_ping_interval                 — 心跳定时发送 ❌
-#   test_event_bus_subscribe_publish             — 事件订阅/发布 ❌
-# 预期：2/7 通过
+#   test_visitor_manager_add_del                 — VisitorManager CRUD ✅
+#   test_login_retry_backoff                     — 模拟登录失败→退避重试 ✅
+#   test_control_handles_req_work_conn           — 收到 ReqWorkConn → 创建新连接 ✅
+#   test_heartbeat_ping_interval                 — 心跳定时发送 ✅
+#   test_event_bus_subscribe_publish             — 事件订阅/发布 ✅
+# 预期：7/7 通过
 ```
 
 ---
@@ -593,13 +593,13 @@ cargo test --test e2e_tcp_proxy
 
 ## P9: 集成测试 🔶 60% 完成
 
-### 9.1 单元测试（63 个测试全部通过）
+### 9.1 单元测试（204 个测试全部通过）
 - [x] 消息编解码测试（7 tests: roundtrip, wire format, field names）
 - [x] 配置加载测试（11 tests: TOML/YAML/JSON, defaults, roundtrip）
 - [x] 认证流程测试（9 tests: key derivation, login verify, ping scope）
 - [x] 传输层测试（7 tests: TLS, connector factory, snappy roundtrip）
-- [x] 服务端测试（11 tests: port manager, service, control message handling）
-- [x] 客户端测试（15 tests: control, proxy manager, visitor manager）
+- [x] 服务端测试（12 tests: port manager, service, control message handling）
+- [x] 客户端测试（19 tests: control, proxy manager, visitor manager, event, admin）
 - [x] 代理测试（3 tests: TCP proxy constructor, join function）
 
 ### 9.2 集成测试
@@ -616,7 +616,7 @@ cargo test --test e2e_tcp_proxy
 ### 测试统计
 | 测试类型 | 数量 | 通过 | 状态 |
 |---------|------|------|------|
-| 单元测试 | 199 | ✅ 199 | frp-common: 85, frp-server: 47, frp-client: 67 |
+| 单元测试 | 204 | ✅ 204 | frp-common: 85, frp-server: 48, frp-client: 71 |
 | 集成测试 | 4 | ⚠️ 部分 `#[ignore]` | e2e_basic/e2e_proxy 可运行，e2e_tcp_proxy/go_compat 标记 ignore |
 | E2E 测试 | 1 | ❌ `#[ignore]` | 需二进制文件 |
 | Go 兼容性 | 6 | ❌ `#[ignore]` | 需 Go frp 二进制 |
@@ -647,15 +647,15 @@ frp-server  →  frp-common
 frp-client  →  frp-common
 ```
 
-### 代码统计（2026-04-07 第九次更新 — QUIC 传输层实现）
+### 代码统计（2026-04-07 第十次更新 — 统计校准）
 | Crate | 行数 | 测试数 | 完成度 |
 |-------|------|--------|--------|
-| frp-common | ~4,600 | 85 | 100% |
-| frp-server | ~5,800 | 47 | 98% |
-| frp-client | ~2,300 | 67 | 98% |
+| frp-common | ~5,045 | 85 | 100% |
+| frp-server | ~4,146 | 48 | 98% |
+| frp-client | ~3,872 | 71 | 98% |
 | frps | ~100 | 0 | 100% |
-| frpc | ~200 | 0 | 100% |
-| **总计** | **~13,000** | **199** | **~98%** |
+| frpc | ~96 | 0 | 100% |
+| **总计** | **~13,259** | **204** | **~98%** |
 
 ---
 
@@ -676,7 +676,7 @@ frp-client  →  frp-common
 
 1. **运行 E2E TCP 代理测试** — 启动 frps → frpc → echo server → TCP proxy → 验证数据通路
 2. **运行 Go 兼容性测试** — 需要 Go 版 frp 二进制文件在 PATH 或 `../frp/bin/` 目录
-3. **验证全部 199 个单元测试通过** — `cargo test --workspace` ✅ 已通过
+3. **验证全部 204 个单元测试通过** — `cargo test --workspace` ✅ 已通过
 
 ### 优先级 P1 — 协议完善（近期）
 1. **Dashboard Basic Auth** — axum middleware 添加认证保护

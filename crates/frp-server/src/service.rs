@@ -9,6 +9,7 @@ use frp_common::msg;
 use frp_common::transport::tls as tls_transport;
 use frp_common::transport::QuicListener;
 use crate::control_manager::ControlManager;
+use crate::nat_hole::NatHoleCoordinator;
 use crate::port_manager::PortManager;
 use crate::proxy_registry::ProxyRegistry;
 use crate::vhost;
@@ -18,6 +19,7 @@ pub struct Service {
     control_manager: Arc<ControlManager>,
     port_manager: Arc<PortManager>,
     proxy_registry: Arc<ProxyRegistry>,
+    nat_hole: Arc<NatHoleCoordinator>,
     shutdown_tx: broadcast::Sender<()>,
 }
 
@@ -38,6 +40,7 @@ impl Service {
             control_manager: Arc::new(ControlManager::new()),
             port_manager: Arc::new(port_manager),
             proxy_registry: Arc::new(ProxyRegistry::new()),
+            nat_hole: Arc::new(NatHoleCoordinator::new()),
             shutdown_tx,
         }
     }
@@ -58,6 +61,12 @@ impl Service {
     #[must_use]
     pub fn proxy_registry(&self) -> &Arc<ProxyRegistry> {
         &self.proxy_registry
+    }
+
+    /// Get NAT hole coordinator reference.
+    #[must_use]
+    pub fn nat_hole(&self) -> &Arc<NatHoleCoordinator> {
+        &self.nat_hole
     }
 
     /// Shutdown the service gracefully.
@@ -95,10 +104,12 @@ impl Service {
         if self.cfg.vhost_https_port > 0 {
             let http_routes = self.proxy_registry.get_http_routes();
             let port = self.cfg.vhost_https_port;
-            let _https_shutdown_rx = self.shutdown_tx.subscribe();
+            let tls_cert_file = self.cfg.transport.tls.inner.cert_file.clone();
+            let tls_key_file = self.cfg.transport.tls.inner.key_file.clone();
+            let tls_ca_file = self.cfg.transport.tls.inner.trusted_ca_file.clone();
 
             tokio::spawn(async move {
-                if let Err(e) = run_vhost_https_listener(port, http_routes).await {
+                if let Err(e) = run_vhost_https_listener(port, http_routes, tls_cert_file, tls_key_file, tls_ca_file).await {
                     tracing::error!(port = port, error = %e, "vhost https listener error");
                 }
             });
@@ -157,6 +168,7 @@ impl Service {
                     let cm = self.control_manager.clone();
                     let pm = self.port_manager.clone();
                     let pr = self.proxy_registry.clone();
+                    let nat_hole = self.nat_hole.clone();
                     let auth_method = self.cfg.auth.method.clone();
                     let additional_scopes = self.cfg.auth.additional_scopes.clone();
                     let token = self.cfg.auth.token.clone();
@@ -164,7 +176,7 @@ impl Service {
 
                     tokio::spawn(async move {
                         tokio::select! {
-                            result = run_quic_listener(listener, cm, pm, pr, auth_method, additional_scopes, token) => {
+                            result = run_quic_listener(listener, cm, pm, pr, auth_method, additional_scopes, token, nat_hole) => {
                                 if let Err(e) = result {
                                     tracing::error!(error = %e, "QUIC listener error");
                                 }
@@ -181,6 +193,44 @@ impl Service {
             }
         }
 
+        // Start dashboard if configured
+        if self.cfg.web_server.port > 0 {
+            let dashboard_addr = format!(
+                "{}:{}",
+                if self.cfg.web_server.addr.is_empty() {
+                    "0.0.0.0"
+                } else {
+                    &self.cfg.web_server.addr
+                },
+                self.cfg.web_server.port
+            );
+            let dashboard_socket_addr: std::net::SocketAddr = dashboard_addr.parse()?;
+            let registry = self.proxy_registry.clone();
+            let control_manager = self.control_manager.clone();
+            let bind_port = self.cfg.bind_port;
+            let username = self.cfg.web_server.user.clone();
+            let password = self.cfg.web_server.password.clone();
+            let tls_config = self.cfg.web_server.tls.clone();
+
+            tokio::spawn(async move {
+                if let Err(e) = crate::dashboard::start_dashboard(
+                    dashboard_socket_addr,
+                    registry,
+                    control_manager,
+                    bind_port,
+                    username,
+                    password,
+                    tls_config.as_ref(),
+                )
+                .await
+                {
+                    tracing::error!(error = %e, "dashboard error");
+                }
+            });
+
+            tracing::info!(addr = %dashboard_addr, "dashboard API listening");
+        }
+
         loop {
             tokio::select! {
                 result = listener.accept() => {
@@ -191,6 +241,7 @@ impl Service {
                             let cm = self.control_manager.clone();
                             let pm = self.port_manager.clone();
                             let pr = self.proxy_registry.clone();
+                            let nat_hole = self.nat_hole.clone();
                             let auth_method = self.cfg.auth.method.clone();
                             let additional_scopes = self.cfg.auth.additional_scopes.clone();
                             let token = self.cfg.auth.token.clone();
@@ -204,7 +255,7 @@ impl Service {
                                 };
 
                                 tokio::select! {
-                                    result = handle_control_connection(stream, cm, pm, pr, verifier, disable_custom_tls_first_byte) => {
+                                    result = handle_control_connection(stream, cm, pm, pr, verifier, disable_custom_tls_first_byte, nat_hole) => {
                                         if let Err(e) = result {
                                             tracing::error!(error = %e, "control connection error");
                                         }
@@ -239,6 +290,7 @@ async fn handle_control_connection(
     pr: Arc<ProxyRegistry>,
     verifier: Arc<dyn auth::Verifier + Send + Sync>,
     disable_custom_tls_first_byte: bool,
+    nat_hole: Arc<NatHoleCoordinator>,
 ) -> anyhow::Result<()> {
     if !disable_custom_tls_first_byte {
         match tls_transport::peek_tls_first_byte(&mut stream).await {
@@ -257,7 +309,7 @@ async fn handle_control_connection(
         }
     }
 
-    handle_generic_control_connection(stream, cm, pm, pr, verifier).await
+    handle_generic_control_connection(stream, cm, pm, pr, verifier, nat_hole).await
 }
 
 /// Handle a generic control connection with full message loop (for both TCP and QUIC).
@@ -267,6 +319,7 @@ async fn handle_generic_control_connection<S>(
     pm: Arc<PortManager>,
     pr: Arc<ProxyRegistry>,
     verifier: Arc<dyn auth::Verifier + Send + Sync>,
+    nat_hole: Arc<NatHoleCoordinator>,
 ) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -313,7 +366,7 @@ where
     };
     msg::write_msg(&mut writer, msg::TYPE_LOGIN_RESP, &resp).await?;
 
-    let result = message_loop(&mut reader, &mut writer, &run_id, &cm, &pm, &pr, &verifier).await;
+    let result = message_loop(&mut reader, &mut writer, &run_id, &cm, &pm, &pr, &verifier, &nat_hole).await;
 
     cm.del(&run_id);
     tracing::info!(run_id = %run_id, "control deregistered");
@@ -330,6 +383,7 @@ async fn run_quic_listener(
     auth_method: AuthMethod,
     additional_scopes: Vec<frp_common::config::common::AuthScope>,
     token: String,
+    nat_hole: Arc<NatHoleCoordinator>,
 ) -> anyhow::Result<()> {
     loop {
         let stream = match listener.accept().await {
@@ -343,13 +397,14 @@ async fn run_quic_listener(
         let cm = cm.clone();
         let pm = pm.clone();
         let pr = pr.clone();
+        let nat_hole = nat_hole.clone();
         let verifier: Arc<dyn auth::Verifier + Send + Sync> = match auth_method {
             AuthMethod::Token => Arc::new(auth::TokenAuth::new(additional_scopes.clone(), token.clone())),
             AuthMethod::Oidc => Arc::new(auth::AlwaysPass),
         };
 
         tokio::spawn(async move {
-            if let Err(e) = handle_generic_control_connection(stream, cm, pm, pr, verifier).await {
+            if let Err(e) = handle_generic_control_connection(stream, cm, pm, pr, verifier, nat_hole).await {
                 tracing::error!(error = %e, "QUIC stream connection error");
             }
         });
@@ -365,6 +420,7 @@ async fn message_loop(
     pm: &Arc<PortManager>,
     pr: &Arc<ProxyRegistry>,
     verifier: &Arc<dyn auth::Verifier + Send + Sync>,
+    nat_hole: &Arc<NatHoleCoordinator>,
 ) -> anyhow::Result<()> {
     loop {
         let (msg_type, payload) = match msg::read_raw(reader).await {
@@ -393,6 +449,18 @@ async fn message_loop(
             }
             msg::TYPE_NEW_WORK_CONN => {
                 handle_new_work_conn(&payload, run_id, cm, pr)?;
+            }
+            msg::TYPE_NEW_VISITOR_CONN => {
+                handle_new_visitor_conn(&payload, writer, run_id, cm, pr).await?;
+            }
+            msg::TYPE_NAT_HOLE_VISITOR => {
+                handle_nat_hole_visitor(&payload, writer, nat_hole).await?;
+            }
+            msg::TYPE_NAT_HOLE_CLIENT => {
+                handle_nat_hole_client(&payload, writer, nat_hole).await?;
+            }
+            msg::TYPE_NAT_HOLE_REPORT => {
+                handle_nat_hole_report(&payload, writer, nat_hole).await?;
             }
             _ => {
                 tracing::warn!(run_id = %run_id, msg_type, "unexpected message type");
@@ -624,6 +692,80 @@ fn handle_new_work_conn(
         tracing::info!("work connection registered");
     }
 
+    Ok(())
+}
+
+/// Handle `NewVisitorConn` message.
+async fn handle_new_visitor_conn(
+    payload: &[u8],
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    run_id: &str,
+    cm: &Arc<ControlManager>,
+    _pr: &Arc<ProxyRegistry>,
+) -> anyhow::Result<()> {
+    let visitor_conn: msg::NewVisitorConn = serde_json::from_slice(payload)?;
+    let proxy_name = visitor_conn.proxy_name.clone().unwrap_or_default();
+    let sign_key = visitor_conn.sign_key.clone().unwrap_or_default();
+
+    tracing::info!(
+        run_id = %run_id,
+        proxy_name = %proxy_name,
+        has_sign_key = !sign_key.is_empty(),
+        "new visitor connection"
+    );
+
+    if cm.get(run_id).is_none() {
+        let resp = msg::NewVisitorConnResp {
+            proxy_name: None,
+            error: Some("control not found".to_string()),
+        };
+        msg::write_msg(writer, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await?;
+        return Ok(());
+    }
+
+    let resp = msg::NewVisitorConnResp {
+        proxy_name: Some(proxy_name),
+        error: None,
+    };
+    msg::write_msg(writer, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await?;
+    Ok(())
+}
+
+/// Handle `NatHoleVisitor` message.
+async fn handle_nat_hole_visitor(
+    payload: &[u8],
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    nat_hole: &Arc<NatHoleCoordinator>,
+) -> anyhow::Result<()> {
+    let m: msg::NatHoleVisitor = serde_json::from_slice(payload)?;
+    let resp = nat_hole.handle_visitor(m).await
+        .map_err(|e| anyhow::anyhow!("nat hole visitor error: {e}"))?;
+    msg::write_msg(writer, msg::TYPE_NAT_HOLE_RESP, &resp).await?;
+    Ok(())
+}
+
+/// Handle `NatHoleClient` message.
+async fn handle_nat_hole_client(
+    payload: &[u8],
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    nat_hole: &Arc<NatHoleCoordinator>,
+) -> anyhow::Result<()> {
+    let m: msg::NatHoleClient = serde_json::from_slice(payload)?;
+    let resp = nat_hole.handle_client(m).await
+        .map_err(|e| anyhow::anyhow!("nat hole client error: {e}"))?;
+    msg::write_msg(writer, msg::TYPE_NAT_HOLE_SID, &resp).await?;
+    Ok(())
+}
+
+/// Handle `NatHoleReport` message.
+async fn handle_nat_hole_report(
+    payload: &[u8],
+    _writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    nat_hole: &Arc<NatHoleCoordinator>,
+) -> anyhow::Result<()> {
+    let m: msg::NatHoleReport = serde_json::from_slice(payload)?;
+    nat_hole.handle_report(m).await
+        .map_err(|e| anyhow::anyhow!("nat hole report error: {e}"))?;
     Ok(())
 }
 
@@ -890,39 +1032,87 @@ where
 async fn run_vhost_https_listener(
     port: u16,
     http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+    tls_cert_file: String,
+    tls_key_file: String,
+    tls_ca_file: String,
 ) -> anyhow::Result<()> {
+    use frp_common::transport::tls as tls_transport;
+
+    // Build TLS acceptor
+    let server_config = tls_transport::new_server_tls_config(
+        if tls_cert_file.is_empty() { None } else { Some(&tls_cert_file) },
+        if tls_key_file.is_empty() { None } else { Some(&tls_key_file) },
+        if tls_ca_file.is_empty() { None } else { Some(&tls_ca_file) },
+    )
+    .map_err(|e| anyhow::anyhow!("HTTPS TLS config error: {e}"))?;
+
+    let tls_acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
     let listener = TcpListener::bind(format!("0.0.0.0:{port}")).await?;
 
-    tracing::info!(port = port, "vhost https listener started");
+    tracing::info!(port = port, "vhost HTTPS listener started (TLS)");
 
     loop {
         match listener.accept().await {
             Ok((conn, peer_addr)) => {
-                tracing::debug!(peer = %peer_addr, "vhost https connection");
+                tracing::debug!(peer = %peer_addr, "vhost HTTPS connection");
 
                 let routes = http_routes.clone();
+                let acceptor = tls_acceptor.clone();
+
                 tokio::spawn(async move {
-                    if let Err(e) = handle_vhost_https_conn(conn, routes).await {
-                        tracing::error!(peer = %peer_addr, error = %e, "vhost https error");
+                    match acceptor.accept(conn).await {
+                        Ok(tls_stream) => {
+                            if let Err(e) = handle_vhost_https_conn(tls_stream, routes).await {
+                                tracing::error!(peer = %peer_addr, error = %e, "vhost HTTPS error");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(peer = %peer_addr, error = %e, "TLS handshake failed");
+                        }
                     }
                 });
             }
             Err(e) => {
-                tracing::error!(error = %e, "vhost https accept failed");
+                tracing::error!(error = %e, "vhost HTTPS accept failed");
             }
         }
     }
 }
 
-#[allow(clippy::unused_async)]
-async fn handle_vhost_https_conn<S>(
-    _conn: S,
-    _http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
-) -> anyhow::Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    tracing::debug!("https connection received");
+async fn handle_vhost_https_conn(
+    mut tls_stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let server_name = tls_stream
+        .get_ref()
+        .1
+        .server_name()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+
+    tracing::debug!(sni = %server_name, "extracted SNI from HTTPS connection");
+
+    let (host, buffer) = vhost::extract_host_from_http_header(&mut tls_stream).await?;
+
+    let local_addr = {
+        let routes = http_routes.read().await;
+        if let Some((local_ip, local_port)) = routes.route(&host) {
+            format!("{local_ip}:{local_port}")
+        } else {
+            tracing::warn!(host = %host, sni = %server_name, "no route found for host");
+            return Ok(());
+        }
+    };
+
+    tracing::debug!(host = %host, sni = %server_name, local_addr = %local_addr, "routing to local service");
+
+    let mut local_conn = tokio::net::TcpStream::connect(&local_addr).await?;
+    local_conn.write_all(&buffer).await?;
+
+    crate::proxy::join(tls_stream, local_conn).await?;
+
     Ok(())
 }
 

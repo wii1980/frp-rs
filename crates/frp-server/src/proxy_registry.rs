@@ -31,6 +31,9 @@ pub struct ProxyRuntime {
     pub local_port: i32,
     pub status: ProxyStatus,
     pub stats: Arc<ProxyStats>,
+    pub use_encryption: bool,
+    pub use_compression: bool,
+    pub auth_token: String,
     shutdown_tx: broadcast::Sender<()>,
 }
 
@@ -91,6 +94,9 @@ impl ProxyRegistry {
             local_port,
             status: ProxyStatus::Running,
             stats: stats.clone(),
+            use_encryption: false,
+            use_compression: false,
+            auth_token: String::new(),
             shutdown_tx: shutdown_tx.clone(),
         };
 
@@ -144,6 +150,9 @@ impl ProxyRegistry {
             local_port,
             status: ProxyStatus::Running,
             stats: stats.clone(),
+            use_encryption: false,
+            use_compression: false,
+            auth_token: String::new(),
             shutdown_tx: shutdown_tx.clone(),
         };
 
@@ -204,6 +213,9 @@ impl ProxyRegistry {
             local_port,
             status: ProxyStatus::Running,
             stats: stats.clone(),
+            use_encryption: false,
+            use_compression: false,
+            auth_token: String::new(),
             shutdown_tx: shutdown_tx.clone(),
         };
 
@@ -268,6 +280,9 @@ impl ProxyRegistry {
             local_port,
             status: ProxyStatus::Running,
             stats: stats.clone(),
+            use_encryption: false,
+            use_compression: false,
+            auth_token: String::new(),
             shutdown_tx: shutdown_tx.clone(),
         };
 
@@ -402,7 +417,8 @@ async fn run_tcp_proxy(
                         tokio::spawn(async move {
                             match tokio::net::TcpStream::connect(&target_addr).await {
                                 Ok(local_conn) => {
-                                    if let Err(e) = join(client_conn, local_conn).await {
+                                    let result = join(client_conn, local_conn).await;
+                                    if let Err(e) = result {
                                         tracing::error!(proxy = %proxy_name, error = %e, "join error");
                                     }
                                 }
@@ -562,7 +578,7 @@ async fn handle_vhost_http_connection<S>(
     http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
 ) -> anyhow::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     // Extract Host header from HTTP request
     let (host, buffer) = vhost::extract_host_from_http_header(&mut client_conn).await?;
@@ -588,10 +604,7 @@ where
     // Send the buffered data first (the HTTP request we already read)
     local_conn.write_all(&buffer).await?;
 
-    // Then join both directions
-    join(client_conn, local_conn).await?;
-
-    Ok(())
+    join(client_conn, local_conn).await
 }
 
 /// Run a WebSocket proxy server.
@@ -748,6 +761,9 @@ mod tests {
             local_port: 22,
             status: ProxyStatus::Running,
             stats: Arc::new(ProxyStats::default()),
+            use_encryption: false,
+            use_compression: false,
+            auth_token: String::new(),
             shutdown_tx,
         };
 
@@ -826,6 +842,9 @@ mod tests {
             local_port: 9000,
             status: ProxyStatus::Running,
             stats: Arc::new(ProxyStats::default()),
+            use_encryption: false,
+            use_compression: false,
+            auth_token: String::new(),
             shutdown_tx,
         };
 
