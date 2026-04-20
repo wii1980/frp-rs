@@ -45,3 +45,81 @@ impl Default for ControlManager {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::Control;
+    use frp_common::msg;
+
+    fn make_login(run_id: &str) -> msg::Login {
+        msg::Login {
+            run_id: Some(run_id.into()),
+            user: Some("test_user".into()),
+            client_id: Some("test_client".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_control_manager_new() {
+        let mgr = ControlManager::new();
+        assert_eq!(mgr.count(), 0);
+    }
+
+    #[test]
+    fn test_control_manager_add_and_get() {
+        let mgr = ControlManager::new();
+        let login = make_login("run-001");
+        let control = Control::new(login);
+
+        mgr.add(control);
+        assert_eq!(mgr.count(), 1);
+        assert!(mgr.get("run-001").is_some());
+    }
+
+    #[test]
+    fn test_control_manager_get_missing() {
+        let mgr = ControlManager::new();
+        assert!(mgr.get("nonexistent").is_none());
+    }
+
+    #[test]
+    fn test_control_manager_del() {
+        let mgr = ControlManager::new();
+        mgr.add(Control::new(make_login("run-001")));
+        mgr.add(Control::new(make_login("run-002")));
+        assert_eq!(mgr.count(), 2);
+
+        mgr.del("run-001");
+        assert_eq!(mgr.count(), 1);
+        assert!(mgr.get("run-001").is_none());
+        assert!(mgr.get("run-002").is_some());
+    }
+
+    #[test]
+    fn test_control_manager_del_missing() {
+        let mgr = ControlManager::new();
+        mgr.del("nonexistent");
+        assert_eq!(mgr.count(), 0);
+    }
+
+    #[test]
+    fn test_control_manager_get_all() {
+        let mgr = ControlManager::new();
+        mgr.add(Control::new(make_login("run-001")));
+        mgr.add(Control::new(make_login("run-002")));
+        mgr.add(Control::new(make_login("run-003")));
+
+        let all = mgr.get_all();
+        assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn test_control_manager_overwrite() {
+        let mgr = ControlManager::new();
+        mgr.add(Control::new(make_login("run-001")));
+        mgr.add(Control::new(make_login("run-001")));
+        assert_eq!(mgr.count(), 1);
+    }
+}

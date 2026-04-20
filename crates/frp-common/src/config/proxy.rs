@@ -243,6 +243,11 @@ pub struct PluginConfig {
 }
 
 impl ProxyConfig {
+    /// Validates the proxy configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the plugin configuration is invalid.
     pub fn validate(&self) -> anyhow::Result<()> {
         if let Some(ref plugin) = self.plugin {
             plugin.validate()?;
@@ -252,6 +257,11 @@ impl ProxyConfig {
 }
 
 impl PluginConfig {
+    /// Validates the plugin configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the plugin type is unsupported.
     pub fn validate(&self) -> anyhow::Result<()> {
         match self.r#type.as_str() {
             "static_file" | "http_proxy" | "socks5" => Ok(()),

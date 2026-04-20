@@ -2,12 +2,12 @@
 //!
 //! This module provides two plugin frameworks:
 //!
-//! 1. **LifecyclePlugin** - Lifecycle observer for logging/metrics/audit
+//! 1. **`LifecyclePlugin`** - Lifecycle observer for logging/metrics/audit
 //!    - `on_new_proxy`: Called when a new proxy is created
 //!    - `on_new_work_conn`: Called when a new work connection is established
 //!    - `on_close_proxy`: Called when a proxy is closed
 //!
-//! 2. **TrafficPlugin** - Traffic interceptor that takes ownership of work connections
+//! 2. **`TrafficPlugin`** - Traffic interceptor that takes ownership of work connections
 //!    - `handle_connection`: Plugin takes ownership of stream and handles all data transfer
 
 use async_trait::async_trait;
@@ -80,13 +80,13 @@ pub trait LifecyclePlugin: Send + Sync {
     async fn on_close_proxy(&self, ctx: ProxyContext) -> PluginResult<()>;
 }
 
-/// Backward compatibility: original Plugin trait is now an alias for LifecyclePlugin.
+/// Backward compatibility: original `Plugin` trait is now an alias for `LifecyclePlugin`.
 /// Existing code using `impl Plugin` will continue to work.
 #[async_trait]
 pub trait Plugin: LifecyclePlugin {}
 
 /// Traffic interceptor - takes ownership of work connection.
-/// Unlike LifecyclePlugin which only observes events, TrafficPlugin takes
+/// Unlike `LifecyclePlugin` which only observes events, `TrafficPlugin` takes
 /// full control of the connection and handles all data transfer.
 #[async_trait]
 pub trait TrafficPlugin: Send + Sync {
@@ -102,7 +102,11 @@ pub trait TrafficPlugin: Send + Sync {
     ) -> anyhow::Result<()>;
 }
 
-/// Factory function to create a TrafficPlugin from PluginConfig.
+/// Factory function to create a `TrafficPlugin` from `PluginConfig`.
+///
+/// # Errors
+///
+/// Returns an error if the plugin type is unsupported or if plugin creation fails.
 pub fn create_traffic_plugin(
     config: &crate::config::PluginConfig,
 ) -> anyhow::Result<Box<dyn TrafficPlugin>> {
@@ -127,6 +131,7 @@ pub struct UnixDomainSocketPlugin {
 }
 
 impl UnixDomainSocketPlugin {
+    #[must_use]
     pub fn new(config: &crate::config::PluginConfig) -> Self {
         Self {
             unix_path: config.unix_path.clone(),
@@ -159,6 +164,11 @@ pub struct Http2HttpPlugin {
 }
 
 impl Http2HttpPlugin {
+    /// Creates a new `Http2HttpPlugin`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration is invalid.
     pub fn new(config: &crate::config::PluginConfig) -> anyhow::Result<Self> {
         Ok(Self {
             local_addr: config.local_addr.clone(),
@@ -191,6 +201,11 @@ pub struct Http2HttpsPlugin {
 }
 
 impl Http2HttpsPlugin {
+    /// Creates a new `Http2HttpsPlugin`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration is invalid.
     pub fn new(config: &crate::config::PluginConfig) -> anyhow::Result<Self> {
         Ok(Self {
             local_addr: config.local_addr.clone(),
@@ -225,6 +240,11 @@ pub struct Https2HttpPlugin {
 }
 
 impl Https2HttpPlugin {
+    /// Creates a new `Https2HttpPlugin`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration is invalid.
     pub fn new(config: &crate::config::PluginConfig) -> anyhow::Result<Self> {
         Ok(Self {
             local_addr: config.local_addr.clone(),
@@ -262,6 +282,11 @@ pub struct Https2HttpsPlugin {
 }
 
 impl Https2HttpsPlugin {
+    /// Creates a new `Https2HttpsPlugin`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration is invalid.
     pub fn new(config: &crate::config::PluginConfig) -> anyhow::Result<Self> {
         Ok(Self {
             local_addr: config.local_addr.clone(),
@@ -299,6 +324,11 @@ pub struct Tls2RawPlugin {
 }
 
 impl Tls2RawPlugin {
+    /// Creates a new `Tls2RawPlugin`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration is invalid.
     pub fn new(config: &crate::config::PluginConfig) -> anyhow::Result<Self> {
         Ok(Self {
             local_addr: config.local_addr.clone(),
@@ -334,6 +364,11 @@ pub struct VirtualNetPlugin {
 }
 
 impl VirtualNetPlugin {
+    /// Creates a new `VirtualNetPlugin`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration is invalid.
     pub fn new(config: &crate::config::PluginConfig) -> anyhow::Result<Self> {
         Ok(Self {
             local_addr: config.local_addr.clone(),
@@ -390,20 +425,24 @@ impl PluginType {
             PluginType::VirtualNet => "virtual_net",
         }
     }
+}
 
-    pub fn from_str(s: &str) -> Option<Self> {
+impl std::str::FromStr for PluginType {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "static_file" => Some(Self::StaticFile),
-            "http_proxy" => Some(Self::HttpProxy),
-            "socks5" => Some(Self::Socks5),
-            "unix_domain_socket" => Some(Self::UnixDomainSocket),
-            "http2https" => Some(Self::Http2Https),
-            "https2http" => Some(Self::Https2Http),
-            "https2https" => Some(Self::Https2Https),
-            "http2http" => Some(Self::Http2Http),
-            "tls2raw" => Some(Self::Tls2Raw),
-            "virtual_net" => Some(Self::VirtualNet),
-            _ => None,
+            "static_file" => Ok(Self::StaticFile),
+            "http_proxy" => Ok(Self::HttpProxy),
+            "socks5" => Ok(Self::Socks5),
+            "unix_domain_socket" => Ok(Self::UnixDomainSocket),
+            "http2https" => Ok(Self::Http2Https),
+            "https2http" => Ok(Self::Https2Http),
+            "https2https" => Ok(Self::Https2Https),
+            "http2http" => Ok(Self::Http2Http),
+            "tls2raw" => Ok(Self::Tls2Raw),
+            "virtual_net" => Ok(Self::VirtualNet),
+            _ => Err(()),
         }
     }
 }
@@ -746,19 +785,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_plugin_type_from_str_all_variants() {
-        assert_eq!(PluginType::from_str("static_file"), Some(PluginType::StaticFile));
-        assert_eq!(PluginType::from_str("http_proxy"), Some(PluginType::HttpProxy));
-        assert_eq!(PluginType::from_str("socks5"), Some(PluginType::Socks5));
+        assert_eq!("static_file".parse::<PluginType>().ok(), Some(PluginType::StaticFile));
+        assert_eq!("http_proxy".parse::<PluginType>().ok(), Some(PluginType::HttpProxy));
+        assert_eq!("socks5".parse::<PluginType>().ok(), Some(PluginType::Socks5));
         assert_eq!(
-            PluginType::from_str("unix_domain_socket"),
+            "unix_domain_socket".parse::<PluginType>().ok(),
             Some(PluginType::UnixDomainSocket)
         );
-        assert_eq!(PluginType::from_str("http2https"), Some(PluginType::Http2Https));
-        assert_eq!(PluginType::from_str("https2http"), Some(PluginType::Https2Http));
-        assert_eq!(PluginType::from_str("https2https"), Some(PluginType::Https2Https));
-        assert_eq!(PluginType::from_str("http2http"), Some(PluginType::Http2Http));
-        assert_eq!(PluginType::from_str("tls2raw"), Some(PluginType::Tls2Raw));
-        assert_eq!(PluginType::from_str("virtual_net"), Some(PluginType::VirtualNet));
+        assert_eq!("http2https".parse::<PluginType>().ok(), Some(PluginType::Http2Https));
+        assert_eq!("https2http".parse::<PluginType>().ok(), Some(PluginType::Https2Http));
+        assert_eq!("https2https".parse::<PluginType>().ok(), Some(PluginType::Https2Https));
+        assert_eq!("http2http".parse::<PluginType>().ok(), Some(PluginType::Http2Http));
+        assert_eq!("tls2raw".parse::<PluginType>().ok(), Some(PluginType::Tls2Raw));
+        assert_eq!("virtual_net".parse::<PluginType>().ok(), Some(PluginType::VirtualNet));
     }
 
     #[tokio::test]

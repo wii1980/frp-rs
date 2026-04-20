@@ -13,9 +13,11 @@ pub enum ConfigFormat {
 /// Supports Go-style template syntax: `{{ .Envs.VAR_NAME }}`
 ///
 /// # Examples
-/// ```ignore
+/// ```
+/// use frp_common::config::load::render_env_vars;
+///
 /// let content = r#"server_addr = "{{ .Envs.FRP_SERVER_ADDR }}""#;
-/// std::env::set_var("FRP_SERVER_ADDR", "1.2.3.4");
+/// # unsafe { std::env::set_var("FRP_SERVER_ADDR", "1.2.3.4"); }
 /// let rendered = render_env_vars(content);
 /// assert_eq!(rendered, r#"server_addr = "1.2.3.4""#);
 /// ```

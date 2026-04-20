@@ -654,8 +654,8 @@ mod tests {
             local_port: 9999,
             ..Default::default()
         };
-        let wrapper = ProxyWrapper::new(config);
-        let start_conn = StartWorkConn::default();
+        let _wrapper = ProxyWrapper::new(config);
+        let _start_conn = StartWorkConn::default();
 
         // Just verify the function compiles and has correct signature
         fn check_signature(

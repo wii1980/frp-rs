@@ -205,6 +205,7 @@ allow_ports = [
 }
 
 #[test]
+#[allow(unsafe_code)]
 fn test_env_var_substitution() {
     // SAFETY: Test-only env var manipulation with unique names
     unsafe {
@@ -231,6 +232,7 @@ auth.token = "static_token"
 }
 
 #[test]
+#[allow(unsafe_code)]
 fn test_env_var_missing_var_replaced_with_empty() {
     // SAFETY: Test-only env var cleanup
     unsafe {
@@ -246,6 +248,7 @@ server_port = 7000
 }
 
 #[test]
+#[allow(unsafe_code)]
 fn test_env_var_multiple_vars() {
     // SAFETY: Test-only env var manipulation
     unsafe {
@@ -473,4 +476,238 @@ fn test_proxy_config_validate_with_unsupported_plugin() {
     };
     let result = cfg.validate();
     assert!(result.is_err());
+}
+
+// ---------------------------------------------------------------------------
+// ConfigFormat::detect_from_path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_config_format_detect_toml() {
+    assert_eq!(
+        load::ConfigFormat::detect_from_path("config.toml"),
+        Some(load::ConfigFormat::Toml)
+    );
+    assert_eq!(
+        load::ConfigFormat::detect_from_path("/path/to/server.TOML"),
+        Some(load::ConfigFormat::Toml)
+    );
+}
+
+#[test]
+fn test_config_format_detect_yaml() {
+    assert_eq!(
+        load::ConfigFormat::detect_from_path("config.yaml"),
+        Some(load::ConfigFormat::Yaml)
+    );
+    assert_eq!(
+        load::ConfigFormat::detect_from_path("config.yml"),
+        Some(load::ConfigFormat::Yaml)
+    );
+    assert_eq!(
+        load::ConfigFormat::detect_from_path("/path/to/config.YAML"),
+        Some(load::ConfigFormat::Yaml)
+    );
+}
+
+#[test]
+fn test_config_format_detect_json() {
+    assert_eq!(
+        load::ConfigFormat::detect_from_path("config.json"),
+        Some(load::ConfigFormat::Json)
+    );
+    assert_eq!(
+        load::ConfigFormat::detect_from_path("/path/to/CONFIG.JSON"),
+        Some(load::ConfigFormat::Json)
+    );
+}
+
+#[test]
+fn test_config_format_detect_unknown() {
+    assert_eq!(load::ConfigFormat::detect_from_path("config.xml"), None);
+    assert_eq!(load::ConfigFormat::detect_from_path("config"), None);
+    assert_eq!(load::ConfigFormat::detect_from_path(""), None);
+}
+
+// ---------------------------------------------------------------------------
+// render_env_vars edge cases
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_render_env_vars_no_template() {
+    let content = "server_addr = \"127.0.0.1\"";
+    let rendered = load::render_env_vars(content);
+    assert_eq!(rendered, content);
+}
+
+#[test]
+fn test_render_env_vars_incomplete_template_no_close() {
+    let content = "server_addr = \"{{ .Envs.FRP_ADDR\"";
+    let rendered = load::render_env_vars(content);
+    assert_eq!(rendered, content);
+}
+
+#[test]
+fn test_render_env_vars_multiple_templates() {
+    unsafe {
+        std::env::set_var("FRP_RENDER_TEST_HOST", "example.com");
+        std::env::set_var("FRP_RENDER_TEST_PORT", "8080");
+    }
+
+    let content = "{{ .Envs.FRP_RENDER_TEST_HOST }}:{{ .Envs.FRP_RENDER_TEST_PORT }}";
+    let rendered = load::render_env_vars(content);
+    assert_eq!(rendered, "example.com:8080");
+
+    unsafe {
+        std::env::remove_var("FRP_RENDER_TEST_HOST");
+        std::env::remove_var("FRP_RENDER_TEST_PORT");
+    }
+}
+
+#[test]
+fn test_render_env_vars_undefined_var() {
+    let content = "addr = \"{{ .Envs.FRP_UNDEFINED_TEST_VAR_XYZ }}\"";
+    let rendered = load::render_env_vars(content);
+    assert_eq!(rendered, "addr = \"\"");
+}
+
+// ---------------------------------------------------------------------------
+// AuthMethod / AuthScope serialization
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_auth_method_serialization() {
+    let token: common::AuthMethod = serde_json::from_str("\"token\"").unwrap();
+    assert_eq!(token, common::AuthMethod::Token);
+
+    let oidc: common::AuthMethod = serde_json::from_str("\"oidc\"").unwrap();
+    assert_eq!(oidc, common::AuthMethod::Oidc);
+}
+
+#[test]
+fn test_auth_method_default() {
+    assert_eq!(common::AuthMethod::default(), common::AuthMethod::Token);
+}
+
+// ---------------------------------------------------------------------------
+// LogConfig defaults
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_log_config_defaults() {
+    let cfg = common::LogConfig::default();
+    assert_eq!(cfg.to, "console");
+    assert_eq!(cfg.level, "info");
+    assert_eq!(cfg.max_days, 3);
+    assert!(!cfg.disable_print_color);
+}
+
+#[test]
+fn test_log_config_deserialize_partial() {
+    let json = r#"{"level": "debug"}"#;
+    let cfg: common::LogConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(cfg.to, "console");
+    assert_eq!(cfg.level, "debug");
+    assert_eq!(cfg.max_days, 3);
+}
+
+// ---------------------------------------------------------------------------
+// VisitorType Display
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_visitor_type_display() {
+    use std::fmt::Write;
+    let mut buf = String::new();
+    write!(buf, "{}", visitor::VisitorType::Stcp).unwrap();
+    assert_eq!(buf, "stcp");
+
+    buf.clear();
+    write!(buf, "{}", visitor::VisitorType::Xtcp).unwrap();
+    assert_eq!(buf, "xtcp");
+
+    buf.clear();
+    write!(buf, "{}", visitor::VisitorType::Sudp).unwrap();
+    assert_eq!(buf, "sudp");
+}
+
+// ---------------------------------------------------------------------------
+// VisitorConfig defaults and complete
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_visitor_config_defaults() {
+    let cfg = visitor::VisitorConfig::default();
+    assert_eq!(cfg.r#type, "stcp");
+    assert_eq!(cfg.protocol, "quic");
+    assert_eq!(cfg.bind_addr, "127.0.0.1");
+    assert_eq!(cfg.bind_port, -1);
+    assert_eq!(cfg.max_retries_an_hour, 8);
+    assert_eq!(cfg.min_retry_interval, 90);
+    assert_eq!(cfg.fallback_timeout_ms, 1000);
+}
+
+#[test]
+fn test_visitor_config_complete_sets_default_bind_addr() {
+    let mut cfg = visitor::VisitorConfig {
+        bind_addr: String::new(),
+        ..Default::default()
+    };
+    cfg.complete();
+    assert_eq!(cfg.bind_addr, "127.0.0.1");
+}
+
+#[test]
+fn test_visitor_config_complete_preserves_existing_bind_addr() {
+    let mut cfg = visitor::VisitorConfig {
+        bind_addr: "0.0.0.0".into(),
+        ..Default::default()
+    };
+    cfg.complete();
+    assert_eq!(cfg.bind_addr, "0.0.0.0");
+}
+
+// ---------------------------------------------------------------------------
+// ClientCommonConfig defaults and complete
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_client_common_config_defaults() {
+    let cfg = client::ClientCommonConfig::default();
+    assert_eq!(cfg.server_addr, "0.0.0.0");
+    assert_eq!(cfg.server_port, 7000);
+    assert!(cfg.login_fail_exit);
+    assert_eq!(cfg.udp_packet_size, 1500);
+}
+
+#[test]
+fn test_client_common_config_complete_sets_default_stun() {
+    let mut cfg = client::ClientCommonConfig {
+        nat_hole_stun_server: String::new(),
+        ..Default::default()
+    };
+    cfg.complete();
+    assert_eq!(cfg.nat_hole_stun_server, "stun.easyvoip.com:3478");
+}
+
+#[test]
+fn test_client_common_config_complete_preserves_existing_stun() {
+    let mut cfg = client::ClientCommonConfig {
+        nat_hole_stun_server: "custom.stun:3478".into(),
+        ..Default::default()
+    };
+    cfg.complete();
+    assert_eq!(cfg.nat_hole_stun_server, "custom.stun:3478");
+}
+
+// ---------------------------------------------------------------------------
+// QuicOptions defaults
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_quic_options_defaults() {
+    let opts = common::QuicOptions::default();
+    assert_eq!(opts.keepalive_period, 10);
+    assert_eq!(opts.max_idle_timeout, 30);
+    assert_eq!(opts.max_incoming_streams, 100_000);
 }
