@@ -184,7 +184,7 @@ impl Control {
                     return Ok(());
                 }
                 Err(e) => {
-                    tracing::error!(error = %e, "connection error, will retry");
+                    tracing::warn!(error = %e, "connection error, will retry");
 
                     if reconnect_delay > 1 {
                         self.emit_event(Event::connection_lost());
@@ -208,13 +208,13 @@ impl Control {
     }
 
     async fn login_and_run(&mut self) -> anyhow::Result<()> {
-        self.login().await?;
-        self.emit_event(Event::connection_restored());
-
         let stream = self.connect_to_server().await?;
         let (reader, writer) = tokio::io::split(stream);
         let mut reader = tokio::io::BufReader::new(reader);
         let mut writer = tokio::io::BufWriter::new(writer);
+
+        self.login_with_writer(&mut writer, &mut reader).await?;
+        self.emit_event(Event::connection_restored());
 
         let proxy_manager = self.proxy_manager.read().await;
         for proxy in proxy_manager.list() {
@@ -223,6 +223,45 @@ impl Control {
         drop(proxy_manager);
 
         self.run(&mut reader, &mut writer).await
+    }
+
+    /// Login using existing writer (single connection for Login + NewProxy)
+    async fn login_with_writer(
+        &mut self,
+        writer: &mut tokio::io::BufWriter<impl tokio::io::AsyncWrite + Unpin>,
+        reader: &mut tokio::io::BufReader<impl tokio::io::AsyncRead + Unpin>,
+    ) -> anyhow::Result<()> {
+        let mut login = msg::Login {
+            version: Some("0.1.0".into()),
+            hostname: Some(gethostname::gethostname().to_string_lossy().into()),
+            os: Some(std::env::consts::OS.into()),
+            arch: Some(std::env::consts::ARCH.into()),
+            user: Some(self.config.user.clone()),
+            timestamp: Some(chrono::Utc::now().timestamp()),
+            pool_count: Some(self.config.transport.pool_count),
+            privilege_key: None,
+            run_id: None,
+            client_id: Some(self.config.client_id.clone()),
+            metas: Some(self.config.metadatas.clone()),
+            client_spec: None,
+        };
+
+        self.setter.set_login(&mut login).map_err(|e| anyhow::anyhow!(e))?;
+
+        msg::write_msg(writer, msg::TYPE_LOGIN, &login).await?;
+
+        let (msg_type, payload) = msg::read_raw(reader).await?;
+        if msg_type != msg::TYPE_LOGIN_RESP {
+            anyhow::bail!("expected LoginResp, got type {msg_type:#x}");
+        }
+
+        let resp: msg::LoginResp = serde_json::from_slice(&payload)?;
+        if let Some(err) = resp.error {
+            anyhow::bail!("login failed: {err}");
+        }
+
+        tracing::info!(run_id = %self.run_id, "login successful");
+        Ok(())
     }
 
     async fn handle_message(
@@ -371,6 +410,10 @@ impl Control {
         writer: &mut (impl tokio::io::AsyncWrite + Unpin),
         proxy: &frp_common::config::proxy::ProxyConfig,
     ) -> anyhow::Result<()> {
+        let mut metas = std::collections::HashMap::new();
+        metas.insert("local_ip".to_string(), proxy.local_ip.clone());
+        metas.insert("local_port".to_string(), proxy.local_port.to_string());
+
         let new_proxy = msg::NewProxy {
             proxy_name: Some(proxy.name.clone()),
             proxy_type: Some(proxy.r#type.clone()),
@@ -379,6 +422,7 @@ impl Control {
             remote_port: Some(proxy.remote_port),
             custom_domains: Some(proxy.domain.custom_domains.clone()),
             subdomain: Some(proxy.domain.subdomain.clone()),
+            metas: Some(metas),
             ..Default::default()
         };
 
