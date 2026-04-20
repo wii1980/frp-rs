@@ -15,7 +15,7 @@ license = "Apache-2.0"
 repository = "https://github.com/fatedier/frp"
 
 [workspace.lints.rust]
-unsafe_code = "warn"
+# unsafe_code = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

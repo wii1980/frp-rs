@@ -4,6 +4,50 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 
+[dev-dependencies]
+reqwest = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[[test]]
+name = "e2e_http_proxy"
+path = "../../tests/e2e_http_proxy.rs"
+
+[[test]]
+name = "e2e_tcpmux"
+path = "../../tests/e2e_tcpmux.rs"
+
+[[test]]
+name = "e2e_store"
+path = "../../tests/e2e_store.rs"
+
+[[test]]
+name = "e2e_chaos"
+path = "../../tests/e2e_chaos.rs"
+
+[[test]]
+name = "e2e_ssh_tunnel"
+path = "../../tests/e2e_ssh_tunnel.rs"
+
+[[test]]
+name = "e2e_monitor"
+path = "../../tests/e2e_monitor.rs"
+
+[[test]]
+name = "e2e_basic"
+path = "../../tests/e2e_basic.rs"
+
+[[test]]
+name = "e2e_proxy"
+path = "../../tests/e2e_proxy.rs"
+
+[[test]]
+name = "e2e_tcp_proxy"
+path = "../../tests/e2e_tcp_proxy.rs"
+
+[[test]]
+name = "go_compat"
+path = "../../tests/go_compat.rs"
+
 [dependencies]
 tokio = { workspace = true }
 serde = { workspace = true }
