@@ -114,6 +114,7 @@ pub struct ClientTransportConfig {
     pub heartbeat_interval: i64,
     #[serde(default = "default_neg1")]
     pub heartbeat_timeout: i64,
+    #[serde(default)]
     pub tls: TLSClientConfig,
 }
 
