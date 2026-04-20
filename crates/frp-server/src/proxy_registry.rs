@@ -188,6 +188,7 @@ impl ProxyRegistry {
         local_port: i32,
         _remote_port: i32,
         vhost_port: i32,
+        custom_domains: Vec<String>,
     ) -> anyhow::Result<()> {
         let proxy_name = name.clone();
         let proxy_name_for_log = proxy_name.clone();
@@ -199,7 +200,9 @@ impl ProxyRegistry {
 
         {
             let mut routes = self.http_routes.write().await;
-            routes.add_exact(&proxy_name, local_ip.clone(), local_port);
+            for domain in &custom_domains {
+                routes.add_exact(domain, local_ip.clone(), local_port);
+            }
         }
 
         let (shutdown_tx, _) = broadcast::channel(1);
@@ -222,20 +225,11 @@ impl ProxyRegistry {
         // Store the runtime
         self.proxies.insert(proxy_name.clone(), runtime);
 
-        // Spawn the HTTP proxy task
-        let local_addr = format!("{local_ip}:{local_port}");
-        let listen_addr = format!("0.0.0.0:{vhost_port}");
-        let proxy_name_for_spawn = proxy_name_for_log.clone();
-        let proxy_name_for_error = proxy_name_for_log.clone();
-        let http_routes = self.http_routes.clone();
-
-        tokio::spawn(async move {
-            if let Err(e) = run_http_proxy(proxy_name_for_spawn, listen_addr, local_addr, http_routes, shutdown_tx, stats).await {
-                tracing::error!(proxy = %proxy_name_for_error, error = %e, "http proxy error");
-            }
-        });
-
-        tracing::info!(proxy = %proxy_name_for_log, "http proxy registered and started");
+        tracing::info!(
+            proxy = %proxy_name_for_log,
+            local_addr = format!("{local_ip}:{local_port}"),
+            "http proxy registered (routing via vhost listener on port {vhost_port})"
+        );
         Ok(())
     }
 

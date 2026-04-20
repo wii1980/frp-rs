@@ -259,7 +259,7 @@ impl VhostMuxer {
 
                             tokio::spawn(async move {
                                 if let Err(e) = handle_vhost_connection(conn, &router, &proxies).await {
-                                    tracing::error!(peer = %peer_addr, error = %e, "vhost connection error");
+                                    tracing::warn!(peer = %peer_addr, error = %e, "vhost connection closed");
                                 }
                             });
                         }

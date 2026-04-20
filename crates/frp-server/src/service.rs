@@ -106,6 +106,8 @@ impl Service {
                             let additional_scopes = self.cfg.auth.additional_scopes.clone();
                             let token = self.cfg.auth.token.clone();
                             let disable_custom_tls_first_byte = self.cfg.transport.tls.disable_custom_tls_first_byte;
+                            let vhost_http_port = self.cfg.vhost_http_port;
+                            let vhost_https_port = self.cfg.vhost_https_port;
                             let mut conn_shutdown_rx = self.shutdown_tx.subscribe();
 
                             tokio::spawn(async move {
@@ -115,9 +117,9 @@ impl Service {
                                 };
 
                                 tokio::select! {
-                                    result = handle_control_connection(stream, cm, pm, pr, verifier, disable_custom_tls_first_byte, nat_hole) => {
+                                    result = handle_control_connection(stream, cm, pm, pr, verifier, disable_custom_tls_first_byte, nat_hole, vhost_http_port, vhost_https_port) => {
                                         if let Err(e) = result {
-                                            tracing::error!(error = %e, "control connection error");
+                                            tracing::warn!(error = %e, "control connection closed");
                                         }
                                     }
                                     _ = conn_shutdown_rx.recv() => {
@@ -233,11 +235,13 @@ impl Service {
                 let auth_method = self.cfg.auth.method.clone();
                 let additional_scopes = self.cfg.auth.additional_scopes.clone();
                 let token = self.cfg.auth.token.clone();
+                let vhost_http_port = self.cfg.vhost_http_port;
+                let vhost_https_port = self.cfg.vhost_https_port;
                 let mut quic_shutdown_rx = self.shutdown_tx.subscribe();
 
                 tokio::spawn(async move {
                     tokio::select! {
-                        result = run_quic_listener(listener, cm, pm, pr, auth_method, additional_scopes, token, nat_hole) => {
+                        result = run_quic_listener(listener, cm, pm, pr, auth_method, additional_scopes, token, nat_hole, vhost_http_port, vhost_https_port) => {
                             if let Err(e) = result {
                                 tracing::error!(error = %e, "QUIC listener error");
                             }
@@ -310,6 +314,8 @@ async fn handle_control_connection(
     verifier: Arc<dyn auth::Verifier + Send + Sync>,
     disable_custom_tls_first_byte: bool,
     nat_hole: Arc<NatHoleCoordinator>,
+    vhost_http_port: u16,
+    vhost_https_port: u16,
 ) -> anyhow::Result<()> {
     if !disable_custom_tls_first_byte {
         match tls_transport::peek_tls_first_byte(&mut stream).await {
@@ -328,7 +334,7 @@ async fn handle_control_connection(
         }
     }
 
-    handle_generic_control_connection(stream, cm, pm, pr, verifier, nat_hole).await
+    handle_generic_control_connection(stream, cm, pm, pr, verifier, nat_hole, vhost_http_port, vhost_https_port).await
 }
 
 /// Handle a generic control connection with full message loop (for both TCP and QUIC).
@@ -339,6 +345,8 @@ async fn handle_generic_control_connection<S>(
     pr: Arc<ProxyRegistry>,
     verifier: Arc<dyn auth::Verifier + Send + Sync>,
     nat_hole: Arc<NatHoleCoordinator>,
+    vhost_http_port: u16,
+    vhost_https_port: u16,
 ) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -385,7 +393,7 @@ where
     };
     msg::write_msg(&mut writer, msg::TYPE_LOGIN_RESP, &resp).await?;
 
-    let result = message_loop(&mut reader, &mut writer, &run_id, &cm, &pm, &pr, &verifier, &nat_hole).await;
+    let result = message_loop(&mut reader, &mut writer, &run_id, &cm, &pm, &pr, &verifier, &nat_hole, vhost_http_port, vhost_https_port).await;
 
     cm.del(&run_id);
     tracing::info!(run_id = %run_id, "control deregistered");
@@ -403,6 +411,8 @@ async fn run_quic_listener(
     additional_scopes: Vec<frp_common::config::common::AuthScope>,
     token: String,
     nat_hole: Arc<NatHoleCoordinator>,
+    vhost_http_port: u16,
+    vhost_https_port: u16,
 ) -> anyhow::Result<()> {
     loop {
         let stream = match listener.accept().await {
@@ -423,7 +433,7 @@ async fn run_quic_listener(
         };
 
         tokio::spawn(async move {
-            if let Err(e) = handle_generic_control_connection(stream, cm, pm, pr, verifier, nat_hole).await {
+            if let Err(e) = handle_generic_control_connection(stream, cm, pm, pr, verifier, nat_hole, vhost_http_port, vhost_https_port).await {
                 tracing::error!(error = %e, "QUIC stream connection error");
             }
         });
@@ -440,6 +450,8 @@ async fn message_loop(
     pr: &Arc<ProxyRegistry>,
     verifier: &Arc<dyn auth::Verifier + Send + Sync>,
     nat_hole: &Arc<NatHoleCoordinator>,
+    vhost_http_port: u16,
+    vhost_https_port: u16,
 ) -> anyhow::Result<()> {
     loop {
         let (msg_type, payload) = match msg::read_raw(reader).await {
@@ -461,7 +473,7 @@ async fn message_loop(
                 handle_ping(&payload, writer, verifier).await?;
             }
             msg::TYPE_NEW_PROXY => {
-                handle_new_proxy(&payload, writer, run_id, cm, pm, pr).await?;
+                handle_new_proxy(&payload, writer, run_id, cm, pm, pr, vhost_http_port, vhost_https_port).await?;
             }
             msg::TYPE_CLOSE_PROXY => {
                 handle_close_proxy(&payload, writer, run_id, cm, pm, pr).await?;
@@ -520,6 +532,8 @@ async fn handle_new_proxy(
     cm: &Arc<ControlManager>,
     pm: &Arc<PortManager>,
     pr: &Arc<ProxyRegistry>,
+    vhost_http_port: u16,
+    vhost_https_port: u16,
 ) -> anyhow::Result<()> {
     let new_proxy: msg::NewProxy = serde_json::from_slice(payload)?;
     let proxy_name = new_proxy.proxy_name.clone().unwrap_or_default();
@@ -597,7 +611,8 @@ async fn handle_new_proxy(
             "http" => {
                 let vhost_port = new_proxy.metas.as_ref()
                     .and_then(|m| m.get("vhost_port").and_then(|v| v.parse().ok()))
-                    .unwrap_or(remote_port);
+                    .unwrap_or(i32::from(vhost_http_port));
+                let custom_domains = new_proxy.custom_domains.clone().unwrap_or_default();
                 if vhost_port > 0 {
                     pr.register_http_proxy(
                         proxy_name.clone(),
@@ -605,8 +620,10 @@ async fn handle_new_proxy(
                         local_port,
                         remote_port,
                         vhost_port,
+                        custom_domains,
                     ).await
                 } else {
+                    tracing::warn!(proxy_name = %proxy_name, "no vhost_http_port configured");
                     Ok(())
                 }
             }
@@ -839,7 +856,7 @@ mod tests {
         let payload = serde_json::to_vec(&new_proxy).unwrap();
 
         let mut writer = Vec::new();
-        handle_new_proxy(&payload, &mut writer, "test-run-id", &cm, &pm, &pr)
+        handle_new_proxy(&payload, &mut writer, "test-run-id", &cm, &pm, &pr, 0, 0)
             .await
             .unwrap();
 
@@ -884,7 +901,7 @@ mod tests {
         let payload = serde_json::to_vec(&new_proxy).unwrap();
 
         let mut writer = Vec::new();
-        handle_new_proxy(&payload, &mut writer, "test-run-id", &cm, &pm, &pr)
+        handle_new_proxy(&payload, &mut writer, "test-run-id", &cm, &pm, &pr, 0, 0)
             .await
             .unwrap();
 
@@ -1008,7 +1025,7 @@ async fn run_vhost_http_listener(
                 let routes = http_routes.clone();
                 tokio::spawn(async move {
                     if let Err(e) = handle_vhost_http_conn(conn, routes).await {
-                        tracing::error!(peer = %peer_addr, error = %e, "vhost http error");
+                        tracing::warn!(peer = %peer_addr, error = %e, "vhost http connection closed");
                     }
                 });
             }
@@ -1082,11 +1099,11 @@ async fn run_vhost_https_listener(
                     match acceptor.accept(conn).await {
                         Ok(tls_stream) => {
                             if let Err(e) = handle_vhost_https_conn(tls_stream, routes).await {
-                                tracing::error!(peer = %peer_addr, error = %e, "vhost HTTPS error");
+                                tracing::warn!(peer = %peer_addr, error = %e, "vhost HTTPS connection closed");
                             }
                         }
                         Err(e) => {
-                            tracing::error!(peer = %peer_addr, error = %e, "TLS handshake failed");
+                            tracing::warn!(peer = %peer_addr, error = %e, "TLS handshake failed");
                         }
                     }
                 });
@@ -1151,7 +1168,7 @@ async fn run_websocket_listener(
                 let routes = http_routes.clone();
                 tokio::spawn(async move {
                     if let Err(e) = handle_websocket_conn(conn, routes).await {
-                        tracing::error!(peer = %peer_addr, error = %e, "websocket error");
+                        tracing::warn!(peer = %peer_addr, error = %e, "websocket connection closed");
                     }
                 });
             }
