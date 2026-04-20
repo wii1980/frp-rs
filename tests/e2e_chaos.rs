@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+mod common;
+
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -6,117 +7,140 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-const FRPS_PORT: u16 = 17500;
-const PROXY_PORT: u16 = 17501;
-const ECHO_PORT: u16 = 18095;
+use common::{allocate_port, bin_path, wait_for_port, wait_for_proxy_ready};
 
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
+struct Ports {
+    frps: u16,
+    proxy: u16,
+    echo: u16,
 }
 
-fn bin_path(name: &str) -> PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join(name)
-}
-
-async fn wait_for_port(port: u16) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
-        if TcpStream::connect(format!("127.0.0.1:{port}")).await.is_ok() {
-            return;
+impl Ports {
+    fn allocate() -> Self {
+        Self {
+            frps: allocate_port(),
+            proxy: allocate_port(),
+            echo: allocate_port(),
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("port {port} not ready after 5s");
 }
 
-async fn start_frps() -> anyhow::Result<Child> {
+fn config_path(tag: &str, name: &str) -> std::path::PathBuf {
+    common::project_root().join(format!("{name}_{tag}.toml"))
+}
+
+async fn start_frps(tag: &str, ports: &Ports) -> anyhow::Result<Child> {
     let config = format!(
         r#"
 bind_addr = "127.0.0.1"
-bind_port = {FRPS_PORT}
+bind_port = {frps}
 log.level = "debug"
-"#
+"#,
+        frps = ports.frps,
     );
-
-    let config_path = project_root().join("frps_chaos_test.toml");
-    tokio::fs::write(&config_path, &config).await?;
+    let path = config_path(tag, "frps");
+    tokio::fs::write(&path, &config).await?;
 
     let child = Command::new(bin_path("frps"))
-        .args(["-c", config_path.to_str().unwrap()])
+        .args(["-c", path.to_str().unwrap()])
         .kill_on_drop(true)
         .spawn()?;
 
-    wait_for_port(FRPS_PORT).await;
+    wait_for_port(ports.frps).await;
     Ok(child)
 }
 
-async fn start_frpc() -> anyhow::Result<Child> {
+async fn start_frpc(tag: &str, ports: &Ports) -> anyhow::Result<Child> {
     let config = format!(
         r#"
 server_addr = "127.0.0.1"
-server_port = {FRPS_PORT}
+server_port = {frps}
 log.level = "debug"
 
 [[proxies]]
 name = "test-chaos"
 type = "tcp"
 local_ip = "127.0.0.1"
-local_port = {ECHO_PORT}
-remote_port = {PROXY_PORT}
-"#
+local_port = {echo}
+remote_port = {proxy}
+"#,
+        frps = ports.frps,
+        echo = ports.echo,
+        proxy = ports.proxy,
     );
-
-    let config_path = project_root().join("frpc_chaos_test.toml");
-    tokio::fs::write(&config_path, &config).await?;
+    let path = config_path(tag, "frpc");
+    tokio::fs::write(&path, &config).await?;
 
     let child = Command::new(bin_path("frpc"))
-        .args(["-c", config_path.to_str().unwrap()])
+        .args(["-c", path.to_str().unwrap()])
         .kill_on_drop(true)
         .spawn()?;
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_port(ports.proxy).await;
+    wait_for_proxy_ready(ports.proxy, "PROBE\r\n", 10).await;
     Ok(child)
 }
 
-async fn start_echo_server() -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        use tokio::net::TcpListener;
-        use tokio::io::{AsyncBufReadExt, BufReader};
+fn frpc_config(frpc_tag: &str, _ports: &Ports) -> std::path::PathBuf {
+    config_path(frpc_tag, "frpc")
+}
 
-        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", ECHO_PORT).parse().unwrap();
+async fn write_frpc_config(frpc_tag: &str, ports: &Ports) -> std::path::PathBuf {
+    let config = format!(
+        r#"
+server_addr = "127.0.0.1"
+server_port = {frps}
+log.level = "debug"
+
+[[proxies]]
+name = "test-chaos"
+type = "tcp"
+local_ip = "127.0.0.1"
+local_port = {echo}
+remote_port = {proxy}
+"#,
+        frps = ports.frps,
+        echo = ports.echo,
+        proxy = ports.proxy,
+    );
+    let path = frpc_config(frpc_tag, ports);
+    tokio::fs::write(&path, &config).await.ok();
+    path
+}
+
+async fn start_echo_server(echo_port: u16) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{echo_port}").parse().unwrap();
         let listener = TcpListener::bind(addr).await.unwrap();
-        
-        if let Ok((mut stream, _)) = listener.accept().await {
-            let (reader, mut writer) = stream.split();
-            let mut reader = BufReader::new(reader);
-            let mut line = String::new();
-            
-            loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        writer.write_all(line.as_bytes()).await.ok();
-                        writer.flush().await.ok();
+
+        loop {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let (reader, mut writer) = stream.split();
+                let mut reader = BufReader::new(reader);
+                let mut line = String::new();
+
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            writer.write_all(line.as_bytes()).await.ok();
+                            writer.flush().await.ok();
+                        }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
             }
         }
     })
 }
 
-async fn cleanup() {
-    let _ = tokio::fs::remove_file(project_root().join("frps_chaos_test.toml")).await;
-    let _ = tokio::fs::remove_file(project_root().join("frpc_chaos_test.toml")).await;
+async fn cleanup(tag: &str) {
+    let _ = tokio::fs::remove_file(config_path(tag, "frps")).await;
+    let _ = tokio::fs::remove_file(config_path(tag, "frpc")).await;
 }
 
 #[tokio::test]
@@ -128,14 +152,16 @@ async fn test_proxy_connection_reconnect() {
 
     tracing::info!("Testing chaos - connection recovery after disconnect");
 
-    let mut frps = start_frps().await.expect("failed to start frps");
-    let _echo = start_echo_server().await;
-    let mut frpc = start_frpc().await.expect("failed to start frpc");
+    let tag = "chaos_reconnect";
+    let ports = Ports::allocate();
+    let mut frps = start_frps(tag, &ports).await.expect("failed to start frps");
+    let _echo = start_echo_server(ports.echo).await;
+    let mut frpc = start_frpc(tag, &ports).await.expect("failed to start frpc");
 
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    let proxy_addr = format!("127.0.0.1:{}", ports.proxy);
 
-    let proxy_addr = format!("127.0.0.1:{}", PROXY_PORT);
-    
+    let mut success_count = 0;
+
     for i in 0..3 {
         tracing::info!(attempt = i, "connection attempt");
 
@@ -152,11 +178,14 @@ async fn test_proxy_connection_reconnect() {
 
                 let mut response = vec![0u8; 64];
                 let n = timeout(Duration::from_secs(2), stream.read(&mut response)).await;
-                
+
                 match n {
-                    Ok(Ok(_)) => {
-                        let response_str = String::from_utf8_lossy(&response);
+                    Ok(Ok(bytes_read)) => {
+                        let response_str = String::from_utf8_lossy(&response[..bytes_read]);
                         tracing::info!(response = %response_str, "data received");
+                        if response_str.contains(&format!("chaos-test-{}", i)) {
+                            success_count += 1;
+                        }
                     }
                     _ => {}
                 }
@@ -172,9 +201,15 @@ async fn test_proxy_connection_reconnect() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
+    assert!(
+        success_count >= 1,
+        "expected at least 1 successful echo round-trip, got {}",
+        success_count
+    );
+
     frps.kill().await.ok();
     frpc.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
 }
 
 #[tokio::test]
@@ -186,14 +221,14 @@ async fn test_proxy_failover() {
 
     tracing::info!("Testing chaos - proxy failover");
 
-    let mut frps = start_frps().await.expect("failed to start frps");
-    let _echo = start_echo_server().await;
-    let mut frpc = start_frpc().await.expect("failed to start frpc");
+    let tag = "chaos_failover";
+    let ports = Ports::allocate();
+    let mut frps = start_frps(tag, &ports).await.expect("failed to start frps");
+    let _echo = start_echo_server(ports.echo).await;
+    let mut frpc = start_frpc(tag, &ports).await.expect("failed to start frpc");
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let proxy_addr = format!("127.0.0.1:{}", ports.proxy);
 
-    let proxy_addr = format!("127.0.0.1:{}", PROXY_PORT);
-    
     let result = timeout(
         Duration::from_secs(3),
         TcpStream::connect(&proxy_addr),
@@ -203,24 +238,42 @@ async fn test_proxy_failover() {
     match result {
         Ok(Ok(mut stream)) => {
             tracing::info!("initial connection established");
-            
             stream.write_all(b"initial-test\r\n").await.ok();
-            
             let mut response = vec![0u8; 64];
-            let _ = timeout(Duration::from_secs(2), stream.read(&mut response)).await;
+            let n = timeout(Duration::from_secs(2), stream.read(&mut response)).await;
+            match n {
+                Ok(Ok(bytes_read)) if bytes_read > 0 => {
+                    let response_str = String::from_utf8_lossy(&response[..bytes_read]);
+                    tracing::info!(response = %response_str, "initial echo received");
+                }
+                _ => {
+                    tracing::warn!("initial echo read failed");
+                }
+            }
         }
-        _ => {}
+        Ok(Err(e)) => {
+            panic!("initial connection to proxy failed: {e}");
+        }
+        Err(_) => {
+            panic!("initial connection to proxy timed out");
+        }
     }
 
     tokio::time::sleep(Duration::from_millis(100)).await;
-
     tracing::info!("simulating frpc reconnect");
 
     frpc.kill().await.ok();
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let mut frpc2 = start_frpc().await.expect("failed to restart frpc");
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let tag2 = "chaos_failover_r2";
+    let path = write_frpc_config(tag2, &ports).await;
+    let mut frpc2 = Command::new(bin_path("frpc"))
+        .args(["-c", path.to_str().unwrap()])
+        .kill_on_drop(true)
+        .spawn()
+        .expect("failed to restart frpc");
+
+    wait_for_port(ports.proxy).await;
 
     let result2 = timeout(
         Duration::from_secs(3),
@@ -232,14 +285,18 @@ async fn test_proxy_failover() {
         Ok(Ok(_)) => {
             tracing::info!("reconnection after failover successful");
         }
-        _ => {
-            tracing::warn!("reconnection failed after failover");
+        Ok(Err(e)) => {
+            panic!("reconnection to proxy failed after failover: {e}");
+        }
+        Err(_) => {
+            panic!("reconnection to proxy timed out after failover");
         }
     }
 
     frps.kill().await.ok();
     frpc2.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
+    let _ = tokio::fs::remove_file(frpc_config(tag2, &ports)).await;
 }
 
 #[tokio::test]
@@ -251,14 +308,14 @@ async fn test_frpc_graceful_shutdown() {
 
     tracing::info!("Testing chaos - graceful shutdown during traffic");
 
-    let mut frps = start_frps().await.expect("failed to start frps");
-    let _echo = start_echo_server().await;
-    let mut frpc = start_frpc().await.expect("failed to start frpc");
+    let tag = "chaos_graceful";
+    let ports = Ports::allocate();
+    let mut frps = start_frps(tag, &ports).await.expect("failed to start frps");
+    let _echo = start_echo_server(ports.echo).await;
+    let mut frpc = start_frpc(tag, &ports).await.expect("failed to start frpc");
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let proxy_addr = format!("127.0.0.1:{}", ports.proxy);
 
-    let proxy_addr = format!("127.0.0.1:{}", PROXY_PORT);
-    
     let result = timeout(
         Duration::from_secs(3),
         TcpStream::connect(&proxy_addr),
@@ -274,13 +331,18 @@ async fn test_frpc_graceful_shutdown() {
     frpc.kill().await.ok();
 
     tokio::time::sleep(Duration::from_millis(500)).await;
-
     tracing::info!("checking if frps handles disconnection correctly");
-
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let mut frpc2 = start_frpc().await.expect("failed to restart frpc");
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let tag2 = "chaos_graceful_r2";
+    let path = write_frpc_config(tag2, &ports).await;
+    let mut frpc2 = Command::new(bin_path("frpc"))
+        .args(["-c", path.to_str().unwrap()])
+        .kill_on_drop(true)
+        .spawn()
+        .expect("failed to restart frpc");
+
+    wait_for_port(ports.proxy).await;
 
     let result3 = timeout(
         Duration::from_secs(3),
@@ -292,14 +354,18 @@ async fn test_frpc_graceful_shutdown() {
         Ok(Ok(_)) => {
             tracing::info!("proxy recovered after graceful shutdown");
         }
-        _ => {
-            tracing::warn!("proxy not recovered");
+        Ok(Err(e)) => {
+            panic!("proxy did not recover after graceful shutdown: {e}");
+        }
+        Err(_) => {
+            panic!("proxy recovery timed out after graceful shutdown");
         }
     }
 
     frps.kill().await.ok();
     frpc2.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
+    let _ = tokio::fs::remove_file(frpc_config(tag2, &ports)).await;
 }
 
 #[tokio::test]
@@ -311,14 +377,14 @@ async fn test_network_instability() {
 
     tracing::info!("Testing chaos - network instability simulation");
 
-    let mut frps = start_frps().await.expect("failed to start frps");
-    let _echo = start_echo_server().await;
-    let mut frpc = start_frpc().await.expect("failed to start frpc");
+    let tag = "chaos_netinst";
+    let ports = Ports::allocate();
+    let mut frps = start_frps(tag, &ports).await.expect("failed to start frps");
+    let _echo = start_echo_server(ports.echo).await;
+    let mut frpc = start_frpc(tag, &ports).await.expect("failed to start frpc");
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let proxy_addr = format!("127.0.0.1:{}", ports.proxy);
 
-    let proxy_addr = format!("127.0.0.1:{}", PROXY_PORT);
-    
     let mut success_count = 0;
     let mut fail_count = 0;
 
@@ -348,7 +414,14 @@ async fn test_network_instability() {
 
     tracing::info!(success = success_count, failed = fail_count, "network instability test results");
 
+    assert!(
+        success_count > 0,
+        "expected at least 1 successful connection out of 10 attempts, got {} successes and {} failures",
+        success_count,
+        fail_count
+    );
+
     frps.kill().await.ok();
     frpc.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
 }

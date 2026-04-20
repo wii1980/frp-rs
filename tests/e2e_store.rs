@@ -1,90 +1,104 @@
-use std::path::PathBuf;
+mod common;
+
 use std::time::Duration;
 
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-const FRPS_PORT: u16 = 17300;
-const ADMIN_PORT: u16 = 17400;
-const FRPC_ADMIN_PORT: u16 = 17401;
+use common::{allocate_port, bin_path, wait_for_port};
 
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
+struct Ports {
+    frps: u16,
+    admin: u16,
+    frpc_admin: u16,
 }
 
-fn bin_path(name: &str) -> PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join(name)
-}
-
-async fn wait_for_port(port: u16) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")).await.is_ok() {
-            return;
+impl Ports {
+    fn allocate() -> Self {
+        Self {
+            frps: allocate_port(),
+            admin: allocate_port(),
+            frpc_admin: allocate_port(),
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("port {port} not ready after 5s");
 }
 
-async fn start_frps_with_admin() -> anyhow::Result<Child> {
+fn config_path(tag: &str, name: &str) -> std::path::PathBuf {
+    common::project_root().join(format!("{name}_{tag}.toml"))
+}
+
+fn admin_client() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        "Basic YWRtaW46YWRtaW4=".parse().unwrap(),
+    );
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap()
+}
+
+async fn start_frps_with_admin(tag: &str, ports: &Ports) -> anyhow::Result<Child> {
     let config = format!(
         r#"
 bind_addr = "127.0.0.1"
-bind_port = {FRPS_PORT}
+bind_port = {frps}
 web_server.addr = "127.0.0.1"
-web_server.port = {ADMIN_PORT}
+web_server.port = {admin}
+web_server.user = "admin"
+web_server.password = "admin"
 log.level = "debug"
-"#
+"#,
+        frps = ports.frps,
+        admin = ports.admin,
     );
 
-    let config_path = project_root().join("frps_store_test.toml");
-    tokio::fs::write(&config_path, &config).await?;
+    let path = config_path(tag, "frps");
+    tokio::fs::write(&path, &config).await?;
 
     let child = Command::new(bin_path("frps"))
-        .args(["-c", config_path.to_str().unwrap()])
+        .args(["-c", path.to_str().unwrap()])
         .kill_on_drop(true)
         .spawn()?;
 
+    wait_for_port(ports.frps).await;
+    wait_for_port(ports.admin).await;
     Ok(child)
 }
 
-async fn start_frpc_with_store() -> anyhow::Result<Child> {
+async fn start_frpc_with_store(tag: &str, ports: &Ports) -> anyhow::Result<Child> {
+    let store_path = common::project_root().join(format!("frpc_store_{tag}.json"));
     let config = format!(
         r#"
 server_addr = "127.0.0.1"
-server_port = {FRPS_PORT}
+server_port = {frps}
 web_server.addr = "127.0.0.1"
-web_server.port = {FRPC_ADMIN_PORT}
-store.path = "./frpc_store.json"
+web_server.port = {frpc_admin}
+store.path = "./{store_file}"
 log.level = "debug"
-"#
+"#,
+        frps = ports.frps,
+        frpc_admin = ports.frpc_admin,
+        store_file = store_path.file_name().unwrap().to_str().unwrap(),
     );
 
-    let config_path = project_root().join("frpc_store_test.toml");
-    tokio::fs::write(&config_path, &config).await?;
+    let path = config_path(tag, "frpc");
+    tokio::fs::write(&path, &config).await?;
 
     let child = Command::new(bin_path("frpc"))
-        .args(["-c", config_path.to_str().unwrap()])
+        .args(["-c", path.to_str().unwrap()])
         .kill_on_drop(true)
         .spawn()?;
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_port(ports.frpc_admin).await;
     Ok(child)
 }
 
-async fn cleanup() {
-    let _ = tokio::fs::remove_file(project_root().join("frps_store_test.toml")).await;
-    let _ = tokio::fs::remove_file(project_root().join("frpc_store_test.toml")).await;
-    let _ = tokio::fs::remove_file(project_root().join("frpc_store.json")).await;
+async fn cleanup(tag: &str) {
+    let _ = tokio::fs::remove_file(config_path(tag, "frps")).await;
+    let _ = tokio::fs::remove_file(config_path(tag, "frpc")).await;
+    let _ = tokio::fs::remove_file(common::project_root().join(format!("frpc_store_{tag}.json"))).await;
 }
 
 #[tokio::test]
@@ -96,72 +110,71 @@ async fn test_frps_admin_api_list_proxies() {
 
     tracing::info!("Testing FRPS admin API - list proxies");
 
-    let mut frps = start_frps_with_admin().await.expect("failed to start frps");
-    wait_for_port(FRPS_PORT).await;
+    let tag = "store_list";
+    let ports = Ports::allocate();
+    let mut frps = start_frps_with_admin(tag, &ports).await.expect("failed to start frps");
 
-    let api_url = format!("http://127.0.0.1:{}/api/proxies", ADMIN_PORT);
+    let api_url = format!("http://127.0.0.1:{}/api/proxy/tcp", ports.admin);
     tracing::info!(url = %api_url, "fetching proxies list");
 
-    let result = timeout(
+    let client = admin_client();
+    let resp = timeout(
         Duration::from_secs(5),
-        reqwest::get(&api_url),
+        client.get(&api_url).send(),
     )
-    .await;
+    .await
+    .expect("admin API request timeout")
+    .expect("admin API request failed");
 
-    match result {
-        Ok(Ok(resp)) => {
-            tracing::info!(status = %resp.status(), "admin API response");
-            if let Ok(body) = resp.text().await {
-                tracing::debug!(body = %body, "response body");
-            }
-        }
-        Ok(Err(e)) => {
-            panic!("admin API request failed: {e}");
-        }
-        Err(_) => {
-            panic!("admin API request timeout");
-        }
-    }
+    assert!(resp.status().is_success(), "expected 200, got {}", resp.status());
+    tracing::info!(status = %resp.status(), "admin API response");
+
+    let body = resp.text().await.expect("failed to read body");
+    tracing::debug!(body = %body, "response body");
+    let proxies: Vec<serde_json::Value> =
+        serde_json::from_str(&body).expect("response is not valid JSON array");
+    tracing::info!(count = proxies.len(), "proxies returned");
 
     frps.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
 }
 
 #[tokio::test]
 #[ignore]
-async fn test_frps_admin_api_reload() {
+async fn test_frps_admin_api_health() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")
         .try_init();
 
-    tracing::info!("Testing FRPS admin API - reload config");
+    tracing::info!("Testing FRPS admin API - health check");
 
-    let mut frps = start_frps_with_admin().await.expect("failed to start frps");
-    wait_for_port(FRPS_PORT).await;
+    let tag = "store_health";
+    let ports = Ports::allocate();
+    let mut frps = start_frps_with_admin(tag, &ports).await.expect("failed to start frps");
 
-    let api_url = format!("http://127.0.0.1:{}/api/reload", ADMIN_PORT);
-    let client = reqwest::Client::new();
+    let api_url = format!("http://127.0.0.1:{}/api/health", ports.admin);
+    tracing::info!(url = %api_url, "fetching health status");
 
-    let result = timeout(
+    let client = admin_client();
+    let resp = timeout(
         Duration::from_secs(5),
-        client.post(&api_url).send(),
+        client.get(&api_url).send(),
     )
-    .await;
+    .await
+    .expect("health API request timeout")
+    .expect("health API request failed");
 
-    match result {
-        Ok(Ok(resp)) => {
-            tracing::info!(status = %resp.status(), "reload API response");
-        }
-        Ok(Err(e)) => {
-            panic!("reload API request failed: {e}");
-        }
-        Err(_) => {
-            panic!("reload API request timeout");
-        }
-    }
+    assert!(resp.status().is_success(), "expected 200, got {}", resp.status());
+    tracing::info!(status = %resp.status(), "health API response");
+
+    let body = resp.text().await.expect("failed to read body");
+    tracing::debug!(body = %body, "response body");
+    let json: serde_json::Value =
+        serde_json::from_str(&body).expect("response is not valid JSON");
+    assert!(json["version"].is_string(), "expected version field in health response");
 
     frps.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
 }
 
 #[tokio::test]
@@ -173,35 +186,32 @@ async fn test_frpc_store_api() {
 
     tracing::info!("Testing FRPC Store API - dynamic proxy management");
 
-    let mut frpc = start_frpc_with_store().await.expect("failed to start frpc");
-    wait_for_port(FRPC_ADMIN_PORT).await;
+    let tag = "store_api";
+    let ports = Ports::allocate();
+    let mut frpc = start_frpc_with_store(tag, &ports).await.expect("failed to start frpc");
 
-    let api_url = format!("http://127.0.0.1:{FRPC_ADMIN_PORT}/api/proxies");
+    let api_url = format!("http://127.0.0.1:{}/api/proxy", ports.frpc_admin);
     tracing::info!(url = %api_url, "fetching FRPC proxies list");
 
-    let result = timeout(
+    let resp = timeout(
         Duration::from_secs(5),
         reqwest::get(&api_url),
     )
-    .await;
+    .await
+    .expect("store API request timeout")
+    .expect("store API request failed");
 
-    match result {
-        Ok(Ok(resp)) => {
-            tracing::info!(status = %resp.status(), "store API response");
-            if let Ok(body) = resp.text().await {
-                tracing::debug!(body = %body, "response body");
-            }
-        }
-        Ok(Err(e)) => {
-            panic!("store API request failed: {e}");
-        }
-        Err(_) => {
-            panic!("store API request timeout");
-        }
-    }
+    assert!(resp.status().is_success(), "expected 200, got {}", resp.status());
+    tracing::info!(status = %resp.status(), "store API response");
+
+    let body = resp.text().await.expect("failed to read body");
+    tracing::debug!(body = %body, "response body");
+    let proxies: Vec<serde_json::Value> =
+        serde_json::from_str(&body).expect("response is not valid JSON array");
+    tracing::info!(count = proxies.len(), "proxies returned");
 
     frpc.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
 }
 
 #[tokio::test]
@@ -213,32 +223,34 @@ async fn test_frpc_store_reload() {
 
     tracing::info!("Testing FRPC Store - reload configuration");
 
-    let mut frpc = start_frpc_with_store().await.expect("failed to start frpc");
-    wait_for_port(FRPC_ADMIN_PORT).await;
+    let tag = "store_frpc_reload";
+    let ports = Ports::allocate();
+    let mut frpc = start_frpc_with_store(tag, &ports).await.expect("failed to start frpc");
 
-    let reload_url = format!("http://127.0.0.1:{FRPC_ADMIN_PORT}/api/reload");
+    let reload_url = format!("http://127.0.0.1:{}/api/reload", ports.frpc_admin);
+    tracing::info!(url = %reload_url, "reloading FRPC config");
+
     let client = reqwest::Client::new();
 
-    let result = timeout(
+    let resp = timeout(
         Duration::from_secs(5),
-        client.post(&reload_url).send(),
+        client.get(&reload_url).send(),
     )
-    .await;
+    .await
+    .expect("reload request timeout")
+    .expect("reload request failed");
 
-    match result {
-        Ok(Ok(resp)) => {
-            tracing::info!(status = %resp.status(), "reload response");
-        }
-        Ok(Err(e)) => {
-            panic!("reload request failed: {e}");
-        }
-        Err(_) => {
-            panic!("reload request timeout");
-        }
-    }
+    assert!(resp.status().is_success(), "expected 200, got {}", resp.status());
+    tracing::info!(status = %resp.status(), "reload response");
+
+    let body = resp.text().await.expect("failed to read body");
+    tracing::debug!(body = %body, "reload response body");
+    let json: serde_json::Value =
+        serde_json::from_str(&body).expect("response is not valid JSON");
+    assert_eq!(json["success"], true, "expected success: true, got: {json}");
 
     frpc.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
 }
 
 #[tokio::test]
@@ -250,10 +262,11 @@ async fn test_frpc_store_persistence() {
 
     tracing::info!("Testing FRPC Store - persistence across restarts");
 
-    let mut frpc = start_frpc_with_store().await.expect("failed to start frpc");
-    wait_for_port(FRPC_ADMIN_PORT).await;
+    let tag = "store_persist";
+    let ports = Ports::allocate();
+    let mut frpc = start_frpc_with_store(tag, &ports).await.expect("failed to start frpc");
 
-    let store_file = project_root().join("frpc_store.json");
+    let store_file = common::project_root().join(format!("frpc_store_{tag}.json"));
 
     if store_file.exists() {
         if let Ok(content) = tokio::fs::read_to_string(&store_file).await {
@@ -265,26 +278,31 @@ async fn test_frpc_store_persistence() {
 
     frpc.kill().await.ok();
 
-    let mut frpc2 = start_frpc_with_store().await.expect("failed to restart frpc");
-    wait_for_port(FRPC_ADMIN_PORT).await;
+    let tag2 = "store_persist_r2";
+    let mut frpc2 = start_frpc_with_store(tag2, &ports).await.expect("failed to restart frpc");
 
     tracing::info!("FRPC restarted, checking if proxies restored");
 
-    let api_url = format!("http://127.0.0.1:{FRPC_ADMIN_PORT}/api/proxies");
+    let api_url = format!("http://127.0.0.1:{}/api/proxy", ports.frpc_admin);
     let result = timeout(Duration::from_secs(5), reqwest::get(&api_url)).await;
 
     match result {
         Ok(Ok(resp)) => {
-            tracing::info!(status = %resp.status(), "proxies API response after restart");
+            assert!(resp.status().is_success(), "expected 200, got {}", resp.status());
+            tracing::info!(status = %resp.status(), "proxy API response after restart");
+            if let Ok(body) = resp.text().await {
+                tracing::debug!(body = %body, "response body after restart");
+            }
         }
         Ok(Err(e)) => {
-            panic!("proxies API request failed after restart: {e}");
+            panic!("proxy API request failed after restart: {e}");
         }
         Err(_) => {
-            panic!("proxies API request timeout after restart");
+            panic!("proxy API request timeout after restart");
         }
     }
 
     frpc2.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
+    cleanup(tag2).await;
 }
