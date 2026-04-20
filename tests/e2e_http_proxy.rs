@@ -1,5 +1,6 @@
+mod common;
+
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -7,87 +8,82 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-const FRPS_PORT: u16 = 17100;
-const VHOST_HTTP_PORT: u16 = 17180;
-const ECHO_PORT: u16 = 18090;
+use common::{allocate_port, bin_path, wait_for_http_proxy_ready, wait_for_port};
 
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
+struct Ports {
+    frps: u16,
+    vhost: u16,
+    echo: u16,
 }
 
-fn bin_path(name: &str) -> PathBuf {
-    let root = project_root();
-    root.join("target").join("debug").join(name)
-}
-
-async fn wait_for_port(port: u16) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")).await.is_ok() {
-            return;
+impl Ports {
+    fn allocate() -> Self {
+        Self {
+            frps: allocate_port(),
+            vhost: allocate_port(),
+            echo: allocate_port(),
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("port {port} not ready after 5s");
 }
 
-async fn start_frps() -> anyhow::Result<Child> {
+fn config_path(tag: &str, name: &str) -> std::path::PathBuf {
+    common::project_root().join(format!("{name}_{tag}.toml"))
+}
+
+async fn start_frps(tag: &str, ports: &Ports) -> anyhow::Result<Child> {
     let config = format!(
         r#"
 bind_addr = "127.0.0.1"
-bind_port = {FRPS_PORT}
-vhost_http_port = {VHOST_HTTP_PORT}
+bind_port = {frps}
+vhost_http_port = {vhost}
 log.level = "debug"
-"#
+"#,
+        frps = ports.frps,
+        vhost = ports.vhost,
     );
-
-    let config_path = project_root().join("frps_http_test.toml");
-    tokio::fs::write(&config_path, &config).await?;
+    let path = config_path(tag, "frps");
+    tokio::fs::write(&path, &config).await?;
 
     let child = Command::new(bin_path("frps"))
-        .args(["-c", config_path.to_str().unwrap()])
+        .args(["-c", path.to_str().unwrap()])
         .kill_on_drop(true)
         .spawn()?;
 
-    wait_for_port(FRPS_PORT).await;
+    wait_for_port(ports.frps).await;
     Ok(child)
 }
 
-async fn start_frpc(proxy_name: &str, domain: &str) -> anyhow::Result<Child> {
+async fn start_frpc(tag: &str, proxy_name: &str, domain: &str, ports: &Ports) -> anyhow::Result<Child> {
     let config = format!(
         r#"
 server_addr = "127.0.0.1"
-server_port = {FRPS_PORT}
+server_port = {frps}
 log.level = "debug"
 
 [[proxies]]
 name = "{proxy_name}"
 type = "http"
 local_ip = "127.0.0.1"
-local_port = {ECHO_PORT}
+local_port = {echo}
 custom_domains = ["{domain}"]
-"#
+"#,
+        frps = ports.frps,
+        echo = ports.echo,
     );
-
-    let config_path = project_root().join("frpc_http_test.toml");
-    tokio::fs::write(&config_path, &config).await?;
+    let path = config_path(tag, "frpc");
+    tokio::fs::write(&path, &config).await?;
 
     let child = Command::new(bin_path("frpc"))
-        .args(["-c", config_path.to_str().unwrap()])
+        .args(["-c", path.to_str().unwrap()])
         .kill_on_drop(true)
         .spawn()?;
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_http_proxy_ready(ports.vhost, domain).await;
     Ok(child)
 }
 
-async fn start_http_server() -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    let addr: SocketAddr = format!("127.0.0.1:{}", ECHO_PORT).parse()?;
+async fn start_http_server(echo_port: u16) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let addr: SocketAddr = format!("127.0.0.1:{echo_port}").parse()?;
 
     let handle = tokio::spawn(async move {
         let listener = TcpListener::bind(addr).await.unwrap();
@@ -107,13 +103,13 @@ async fn start_http_server() -> anyhow::Result<tokio::task::JoinHandle<()>> {
         }
     });
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_port(echo_port).await;
     Ok(handle)
 }
 
-async fn cleanup() {
-    let _ = tokio::fs::remove_file(project_root().join("frps_http_test.toml")).await;
-    let _ = tokio::fs::remove_file(project_root().join("frpc_http_test.toml")).await;
+async fn cleanup(tag: &str) {
+    let _ = tokio::fs::remove_file(config_path(tag, "frps")).await;
+    let _ = tokio::fs::remove_file(config_path(tag, "frpc")).await;
 }
 
 #[tokio::test]
@@ -125,15 +121,15 @@ async fn test_http_proxy_basic() {
 
     tracing::info!("Starting HTTP proxy E2E test");
 
-    let mut frps = start_frps().await.expect("failed to start frps");
-    let http_handle = start_http_server().await.expect("failed to start HTTP server");
-    let mut frpc = start_frpc("test-http", "test.example.com")
+    let tag = "http_basic";
+    let ports = Ports::allocate();
+    let mut frps = start_frps(tag, &ports).await.expect("failed to start frps");
+    let http_handle = start_http_server(ports.echo).await.expect("failed to start HTTP server");
+    let mut frpc = start_frpc(tag, "test-http", "test.example.com", &ports)
         .await
         .expect("failed to start frpc");
 
-    wait_for_port(VHOST_HTTP_PORT).await;
-
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{VHOST_HTTP_PORT}"))
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", ports.vhost))
         .await
         .expect("failed to connect to vhost port");
     let request = "GET / HTTP/1.1\r\nHost: test.example.com\r\nConnection: close\r\n\r\n";
@@ -152,7 +148,7 @@ async fn test_http_proxy_basic() {
     frps.kill().await.ok();
     frpc.kill().await.ok();
     http_handle.abort();
-    cleanup().await;
+    cleanup(tag).await;
 }
 
 #[tokio::test]
@@ -162,21 +158,21 @@ async fn test_http_proxy_multiple_domains() {
         .with_env_filter("info")
         .try_init();
 
-    let mut frps = start_frps().await.expect("failed to start frps");
-    let http_handle = start_http_server().await.expect("failed to start HTTP server");
+    let tag = "http_multi";
+    let ports = Ports::allocate();
+    let mut frps = start_frps(tag, &ports).await.expect("failed to start frps");
+    let http_handle = start_http_server(ports.echo).await.expect("failed to start HTTP server");
 
-    let mut frpc1 = start_frpc("test-http-1", "a.example.com")
+    let mut frpc1 = start_frpc("http_multi_a", "test-http-1", "a.example.com", &ports)
         .await
         .expect("failed to start frpc1");
-    let mut frpc2 = start_frpc("test-http-2", "b.example.com")
+    let mut frpc2 = start_frpc("http_multi_b", "test-http-2", "b.example.com", &ports)
         .await
         .expect("failed to start frpc2");
 
-    wait_for_port(VHOST_HTTP_PORT).await;
-
     tracing::info!("Testing multiple domain routing");
 
-    let mut stream1 = TcpStream::connect(format!("127.0.0.1:{VHOST_HTTP_PORT}"))
+    let mut stream1 = TcpStream::connect(format!("127.0.0.1:{}", ports.vhost))
         .await
         .expect("failed to connect to vhost port for domain a");
     let request1 = "GET / HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n";
@@ -192,7 +188,7 @@ async fn test_http_proxy_multiple_domains() {
         "expected HTTP response for a.example.com, got: {response_str1}"
     );
 
-    let mut stream2 = TcpStream::connect(format!("127.0.0.1:{VHOST_HTTP_PORT}"))
+    let mut stream2 = TcpStream::connect(format!("127.0.0.1:{}", ports.vhost))
         .await
         .expect("failed to connect to vhost port for domain b");
     let request2 = "GET / HTTP/1.1\r\nHost: b.example.com\r\nConnection: close\r\n\r\n";
@@ -214,7 +210,9 @@ async fn test_http_proxy_multiple_domains() {
     frpc1.kill().await.ok();
     frpc2.kill().await.ok();
     http_handle.abort();
-    cleanup().await;
+    cleanup(tag).await;
+    cleanup("http_multi_a").await;
+    cleanup("http_multi_b").await;
 }
 
 #[tokio::test]
@@ -224,15 +222,15 @@ async fn test_http_proxy_with_custom_headers() {
         .with_env_filter("info")
         .try_init();
 
-    let mut frps = start_frps().await.expect("failed to start frps");
-    let http_handle = start_http_server().await.expect("failed to start HTTP server");
-    let mut frpc = start_frpc("test-http-headers", "header.test.com")
+    let tag = "http_headers";
+    let ports = Ports::allocate();
+    let mut frps = start_frps(tag, &ports).await.expect("failed to start frps");
+    let http_handle = start_http_server(ports.echo).await.expect("failed to start HTTP server");
+    let mut frpc = start_frpc(tag, "test-http-headers", "header.test.com", &ports)
         .await
         .expect("failed to start frpc");
 
-    wait_for_port(VHOST_HTTP_PORT).await;
-
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{VHOST_HTTP_PORT}"))
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", ports.vhost))
         .await
         .expect("failed to connect to vhost port");
     let request = "GET / HTTP/1.1\r\nHost: header.test.com\r\nX-Custom-Header: test-value\r\nConnection: close\r\n\r\n";
@@ -251,5 +249,5 @@ async fn test_http_proxy_with_custom_headers() {
     frps.kill().await.ok();
     frpc.kill().await.ok();
     http_handle.abort();
-    cleanup().await;
+    cleanup(tag).await;
 }

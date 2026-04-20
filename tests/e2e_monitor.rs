@@ -1,138 +1,141 @@
-use std::path::PathBuf;
+mod common;
+
 use std::time::Duration;
 
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-const FRPS_PORT: u16 = 17700;
-const ADMIN_PORT: u16 = 17750;
+use common::{allocate_port, bin_path, wait_for_port};
 
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
+struct Ports {
+    frps: u16,
+    admin: u16,
+    proxy_remote: u16,
 }
 
-fn bin_path(name: &str) -> PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join(name)
-}
-
-async fn wait_for_port(port: u16) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")).await.is_ok() {
-            return;
+impl Ports {
+    fn allocate() -> Self {
+        Self {
+            frps: allocate_port(),
+            admin: allocate_port(),
+            proxy_remote: allocate_port(),
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("port {port} not ready after 5s");
 }
 
-async fn start_frps_with_monitor() -> anyhow::Result<Child> {
+fn config_path(tag: &str, name: &str) -> std::path::PathBuf {
+    common::project_root().join(format!("{name}_{tag}.toml"))
+}
+
+fn admin_client() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        "Basic YWRtaW46YWRtaW4=".parse().unwrap(),
+    );
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap()
+}
+
+async fn start_frps_with_monitor(tag: &str, ports: &Ports) -> anyhow::Result<Child> {
     let config = format!(
         r#"
 bind_addr = "127.0.0.1"
-bind_port = {FRPS_PORT}
+bind_port = {frps}
 web_server.addr = "127.0.0.1"
-web_server.port = {ADMIN_PORT}
+web_server.port = {admin}
+web_server.user = "admin"
+web_server.password = "admin"
 enable_prometheus = true
 log.level = "debug"
-"#
+"#,
+        frps = ports.frps,
+        admin = ports.admin,
     );
 
-    let config_path = project_root().join("frps_monitor_test.toml");
-    tokio::fs::write(&config_path, &config).await?;
+    let path = config_path(tag, "frps");
+    tokio::fs::write(&path, &config).await?;
 
     let child = Command::new(bin_path("frps"))
-        .args(["-c", config_path.to_str().unwrap()])
+        .args(["-c", path.to_str().unwrap()])
         .kill_on_drop(true)
         .spawn()?;
 
+    wait_for_port(ports.frps).await;
+    wait_for_port(ports.admin).await;
     Ok(child)
 }
 
-async fn start_frpc() -> anyhow::Result<Child> {
+async fn start_frpc(tag: &str, ports: &Ports, echo_port: u16) -> anyhow::Result<Child> {
     let config = format!(
         r#"
 server_addr = "127.0.0.1"
-server_port = {FRPS_PORT}
+server_port = {frps}
 log.level = "debug"
 
 [[proxies]]
 name = "test-monitor"
 type = "tcp"
 local_ip = "127.0.0.1"
-local_port = 18080
-remote_port = 17781
-"#
+local_port = {echo}
+remote_port = {proxy}
+"#,
+        frps = ports.frps,
+        echo = echo_port,
+        proxy = ports.proxy_remote,
     );
 
-    let config_path = project_root().join("frpc_monitor_test.toml");
-    tokio::fs::write(&config_path, &config).await?;
+    let path = config_path(tag, "frpc");
+    tokio::fs::write(&path, &config).await?;
 
     let child = Command::new(bin_path("frpc"))
-        .args(["-c", config_path.to_str().unwrap()])
+        .args(["-c", path.to_str().unwrap()])
         .kill_on_drop(true)
         .spawn()?;
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_port(ports.proxy_remote).await;
     Ok(child)
 }
 
-async fn cleanup() {
-    let _ = tokio::fs::remove_file(project_root().join("frps_monitor_test.toml")).await;
-    let _ = tokio::fs::remove_file(project_root().join("frpc_monitor_test.toml")).await;
+async fn cleanup(tag: &str) {
+    let _ = tokio::fs::remove_file(config_path(tag, "frps")).await;
+    let _ = tokio::fs::remove_file(config_path(tag, "frpc")).await;
 }
 
 #[tokio::test]
 #[ignore]
-async fn test_prometheus_metrics_enabled() {
+async fn test_prometheus_metrics() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")
         .try_init();
 
-    tracing::info!("Testing Monitor - Prometheus metrics endpoint");
+    let tag = "mon_prom";
+    let ports = Ports::allocate();
+    let mut frps = start_frps_with_monitor(tag, &ports)
+        .await
+        .expect("failed to start frps");
 
-    let mut frps = start_frps_with_monitor().await.expect("failed to start frps");
-    wait_for_port(FRPS_PORT).await;
-
-    let metrics_url = format!("http://127.0.0.1:{}/metrics", ADMIN_PORT);
-    tracing::info!(url = %metrics_url, "fetching Prometheus metrics");
-
-    let result = timeout(
+    let client = admin_client();
+    let resp = timeout(
         Duration::from_secs(5),
-        reqwest::get(&metrics_url),
+        client.get(format!("http://127.0.0.1:{}/metrics", ports.admin)).send(),
     )
-    .await;
+    .await
+    .expect("metrics request timeout")
+    .expect("metrics request failed");
 
-    match result {
-        Ok(Ok(resp)) => {
-            tracing::info!(status = %resp.status(), "metrics endpoint response");
-            if let Ok(body) = resp.text().await {
-                let line_count = body.lines().count();
-                tracing::info!(lines = line_count, "metrics content");
+    assert!(resp.status().is_success(), "expected 200, got {}", resp.status());
 
-                if body.contains("frp_") {
-                    tracing::info!("FRP metrics found in Prometheus format");
-                }
-            }
-        }
-        Ok(Err(e)) => {
-            panic!("metrics request failed: {e}");
-        }
-        Err(_) => {
-            panic!("metrics request timeout");
-        }
-    }
+    let body = resp.text().await.expect("failed to read metrics body");
+    assert!(
+        body.contains("frps_proxies_total"),
+        "expected frps_proxies_total metric, got:\n{body}"
+    );
 
     frps.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
 }
 
 #[tokio::test]
@@ -142,33 +145,36 @@ async fn test_server_info_endpoint() {
         .with_env_filter("info")
         .try_init();
 
-    tracing::info!("Testing Monitor - server info endpoint");
+    let tag = "mon_info";
+    let ports = Ports::allocate();
+    let mut frps = start_frps_with_monitor(tag, &ports)
+        .await
+        .expect("failed to start frps");
 
-    let mut frps = start_frps_with_monitor().await.expect("failed to start frps");
-    wait_for_port(FRPS_PORT).await;
-
-    let info_url = format!("http://127.0.0.1:{}/api/server_info", ADMIN_PORT);
-    let result = timeout(
+    let client = admin_client();
+    let resp = timeout(
         Duration::from_secs(5),
-        reqwest::get(&info_url),
+        client
+            .get(format!("http://127.0.0.1:{}/api/serverinfo", ports.admin))
+            .send(),
     )
-    .await;
+    .await
+    .expect("server info request timeout")
+    .expect("server info request failed");
 
-    match result {
-        Ok(Ok(resp)) => {
-            tracing::info!(status = %resp.status(), "server info response");
-            let _body = resp.text().await;
-        }
-        Ok(Err(e)) => {
-            panic!("server info request failed: {e}");
-        }
-        Err(_) => {
-            panic!("server info request timeout");
-        }
-    }
+    assert!(
+        resp.status().is_success(),
+        "expected 200, got {}",
+        resp.status()
+    );
+
+    let body = resp.text().await.expect("failed to read body");
+    let json: serde_json::Value = serde_json::from_str(&body).expect("response is not valid JSON");
+    assert!(json["version"].is_string(), "expected version field");
+    assert_eq!(json["bind_port"], ports.frps);
 
     frps.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
 }
 
 #[tokio::test]
@@ -178,38 +184,48 @@ async fn test_proxy_stats_endpoint() {
         .with_env_filter("info")
         .try_init();
 
-    tracing::info!("Testing Monitor - proxy stats endpoint");
+    let tag = "mon_stats";
+    let ports = Ports::allocate();
+    let echo_port = allocate_port();
+    let mut frps = start_frps_with_monitor(tag, &ports)
+        .await
+        .expect("failed to start frps");
+    let mut frpc = start_frpc(tag, &ports, echo_port)
+        .await
+        .expect("failed to start frpc");
 
-    let mut frps = start_frps_with_monitor().await.expect("failed to start frps");
-    let mut frpc = start_frpc().await.expect("failed to start frpc");
-    wait_for_port(FRPS_PORT).await;
-    wait_for_port(17781).await;
-
-    let stats_url = format!("http://127.0.0.1:{}/api/proxies", ADMIN_PORT);
-    let result = timeout(
+    let client = admin_client();
+    let resp = timeout(
         Duration::from_secs(5),
-        reqwest::get(&stats_url),
+        client
+            .get(format!(
+                "http://127.0.0.1:{}/api/proxy/tcp",
+                ports.admin
+            ))
+            .send(),
     )
-    .await;
+    .await
+    .expect("proxy stats request timeout")
+    .expect("proxy stats request failed");
 
-    match result {
-        Ok(Ok(resp)) => {
-            tracing::info!(status = %resp.status(), "proxies stats response");
-            if let Ok(body) = resp.text().await {
-                tracing::debug!(body_len = body.len(), "proxies data");
-            }
-        }
-        Ok(Err(e)) => {
-            panic!("proxies stats request failed: {e}");
-        }
-        Err(_) => {
-            panic!("proxies stats request timeout");
-        }
-    }
+    assert!(
+        resp.status().is_success(),
+        "expected 200, got {}",
+        resp.status()
+    );
+
+    let body = resp.text().await.expect("failed to read body");
+    let proxies: Vec<serde_json::Value> =
+        serde_json::from_str(&body).expect("response is not valid JSON array");
+    let names: Vec<&str> = proxies.iter().filter_map(|p| p["name"].as_str()).collect();
+    assert!(
+        names.contains(&"test-monitor"),
+        "expected proxy 'test-monitor', got: {names:?}"
+    );
 
     frps.kill().await.ok();
     frpc.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
 }
 
 #[tokio::test]
@@ -219,38 +235,41 @@ async fn test_traffic_statistics() {
         .with_env_filter("info")
         .try_init();
 
-    tracing::info!("Testing Monitor - traffic statistics");
+    let tag = "mon_traffic";
+    let ports = Ports::allocate();
+    let echo_port = allocate_port();
+    let mut frps = start_frps_with_monitor(tag, &ports)
+        .await
+        .expect("failed to start frps");
+    let _frpc = start_frpc(tag, &ports, echo_port)
+        .await
+        .expect("failed to start frpc");
 
-    let mut frps = start_frps_with_monitor().await.expect("failed to start frps");
-    let _frpc = start_frpc().await.expect("failed to start frpc");
-    wait_for_port(FRPS_PORT).await;
-    wait_for_port(17781).await;
-
-    let metrics_url = format!("http://127.0.0.1:{}/metrics", ADMIN_PORT);
-
-    let result = timeout(
+    let client = admin_client();
+    let resp = timeout(
         Duration::from_secs(5),
-        reqwest::get(&metrics_url),
+        client
+            .get(format!("http://127.0.0.1:{}/metrics", ports.admin))
+            .send(),
     )
-    .await;
+    .await
+    .expect("traffic stats request timeout")
+    .expect("traffic stats request failed");
 
-    match result {
-        Ok(Ok(resp)) => {
-            if let Ok(body) = resp.text().await {
-                let has_traffic_metrics = body.contains("proxy") || body.contains("traffic") || body.contains("bytes");
-                tracing::info!(has_traffic = has_traffic_metrics, "traffic metrics present");
-            }
-        }
-        Ok(Err(e)) => {
-            panic!("traffic statistics request failed: {e}");
-        }
-        Err(_) => {
-            panic!("traffic statistics request timeout");
-        }
-    }
+    assert!(
+        resp.status().is_success(),
+        "expected 200, got {}",
+        resp.status()
+    );
+
+    let body = resp.text().await.expect("failed to read metrics body");
+    assert!(
+        body.contains("frps_traffic_bytes_total"),
+        "expected frps_traffic_bytes_total metric, got:\n{body}"
+    );
 
     frps.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
 }
 
 #[tokio::test]
@@ -260,69 +279,65 @@ async fn test_health_check_endpoint() {
         .with_env_filter("info")
         .try_init();
 
-    tracing::info!("Testing Monitor - health check endpoint");
+    let tag = "mon_health";
+    let ports = Ports::allocate();
+    let mut frps = start_frps_with_monitor(tag, &ports)
+        .await
+        .expect("failed to start frps");
 
-    let mut frps = start_frps_with_monitor().await.expect("failed to start frps");
-    wait_for_port(FRPS_PORT).await;
-
-    let health_url = format!("http://127.0.0.1:{}/health", ADMIN_PORT);
-    let result = timeout(
+    let client = admin_client();
+    let resp = timeout(
         Duration::from_secs(5),
-        reqwest::get(&health_url),
+        client
+            .get(format!("http://127.0.0.1:{}/api/health", ports.admin))
+            .send(),
     )
-    .await;
+    .await
+    .expect("health check request timeout")
+    .expect("health check request failed");
 
-    match result {
-        Ok(Ok(resp)) => {
-            tracing::info!(status = %resp.status(), "health check response");
-        }
-        Ok(Err(e)) => {
-            panic!("health check request failed: {e}");
-        }
-        Err(_) => {
-            panic!("health check request timeout");
-        }
-    }
+    assert!(
+        resp.status().is_success(),
+        "expected 200, got {}",
+        resp.status()
+    );
+
+    let body = resp.text().await.expect("failed to read body");
+    let json: serde_json::Value = serde_json::from_str(&body).expect("response is not valid JSON");
+    assert!(json["version"].is_string(), "expected version field");
 
     frps.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
 }
 
 #[tokio::test]
 #[ignore]
-async fn test_dashboard_access() {
+async fn test_unauthenticated_request_rejected() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")
         .try_init();
 
-    tracing::info!("Testing Monitor - web dashboard");
+    let tag = "mon_auth";
+    let ports = Ports::allocate();
+    let mut frps = start_frps_with_monitor(tag, &ports)
+        .await
+        .expect("failed to start frps");
 
-    let mut frps = start_frps_with_monitor().await.expect("failed to start frps");
-    wait_for_port(FRPS_PORT).await;
-
-    let dashboard_url = format!("http://127.0.0.1:{}", ADMIN_PORT);
-    let result = timeout(
+    let resp = timeout(
         Duration::from_secs(5),
-        reqwest::get(&dashboard_url),
+        reqwest::get(format!("http://127.0.0.1:{}/api/health", ports.admin)),
     )
-    .await;
+    .await
+    .expect("request timeout")
+    .expect("request failed");
 
-    match result {
-        Ok(Ok(resp)) => {
-            tracing::info!(status = %resp.status(), "dashboard response");
-            if let Ok(body) = resp.text().await {
-                let is_html = body.contains("<html") || body.contains("<!DOCTYPE");
-                tracing::info!(is_html = is_html, "dashboard is HTML");
-            }
-        }
-        Ok(Err(e)) => {
-            panic!("dashboard access failed: server not responding: {e}");
-        }
-        Err(_) => {
-            panic!("dashboard access failed: server not responding (timeout)");
-        }
-    }
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "expected 401 for unauthenticated request, got {}",
+        resp.status()
+    );
 
     frps.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
 }
