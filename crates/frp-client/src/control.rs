@@ -423,6 +423,7 @@ impl Control {
             custom_domains: Some(proxy.domain.custom_domains.clone()),
             subdomain: Some(proxy.domain.subdomain.clone()),
             metas: Some(metas),
+            multiplexer: if proxy.multiplexer.is_empty() { None } else { Some(proxy.multiplexer.clone()) },
             ..Default::default()
         };
 

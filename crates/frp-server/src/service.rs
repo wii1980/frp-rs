@@ -87,7 +87,7 @@ impl Service {
 
         self.spawn_vhost_http_listener();
         self.spawn_vhost_https_listener();
-        self.spawn_websocket_listener();
+        self.spawn_tcpmux_http_connect_listener();
         self.spawn_quic_listener();
         self.spawn_dashboard();
 
@@ -177,18 +177,19 @@ impl Service {
         }
     }
 
-    fn spawn_websocket_listener(&self) {
+    fn spawn_tcpmux_http_connect_listener(&self) {
         if self.cfg.tcpmux_http_connect_port > 0 {
             let http_routes = self.proxy_registry.get_http_routes();
             let port = self.cfg.tcpmux_http_connect_port;
+            let passthrough = self.cfg.tcpmux_passthrough;
 
             tokio::spawn(async move {
-                if let Err(e) = run_websocket_listener(port, http_routes).await {
-                    tracing::error!(port = port, error = %e, "websocket listener error");
+                if let Err(e) = run_tcpmux_http_connect_listener(port, http_routes, passthrough).await {
+                    tracing::error!(port = port, error = %e, "tcpmux httpconnect listener error");
                 }
             });
 
-            tracing::info!(port = port, "websocket (tcpmux) proxy listening");
+            tracing::info!(port = port, "tcpmux httpconnect proxy listening");
         }
     }
 
@@ -641,6 +642,20 @@ async fn handle_new_proxy(
                     ).await
                 } else {
                     Ok(())
+                }
+            }
+            "tcpmux" => {
+                let custom_domains = new_proxy.custom_domains.clone().unwrap_or_default();
+                if custom_domains.is_empty() {
+                    tracing::warn!(proxy_name = %proxy_name, "tcpmux proxy requires custom_domains");
+                    Ok(())
+                } else {
+                    pr.register_tcpmux_proxy(
+                        proxy_name.clone(),
+                        local_ip,
+                        local_port,
+                        custom_domains,
+                    ).await
                 }
             }
             _ => {
@@ -1152,6 +1167,7 @@ async fn handle_vhost_https_conn(
     Ok(())
 }
 
+#[allow(dead_code)]
 async fn run_websocket_listener(
     port: u16,
     http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
@@ -1179,6 +1195,7 @@ async fn run_websocket_listener(
     }
 }
 
+#[allow(dead_code)]
 async fn handle_websocket_conn<S>(
     stream: S,
     http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
@@ -1282,6 +1299,86 @@ where
     };
 
     tokio::join!(ws_to_local, local_to_ws);
+
+    Ok(())
+}
+
+fn parse_connect_host(request: &str) -> anyhow::Result<String> {
+    let first_line = request.lines().next().unwrap_or("");
+    let parts: Vec<&str> = first_line.split_whitespace().collect();
+    if parts.len() < 2 || parts[0].to_uppercase() != "CONNECT" {
+        anyhow::bail!("not a valid CONNECT request: {first_line}");
+    }
+    let host = parts[1];
+    Ok(host.split(':').next().unwrap_or(host).to_string())
+}
+
+async fn run_tcpmux_http_connect_listener(
+    port: u16,
+    http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+    passthrough: bool,
+) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(format!("0.0.0.0:{port}")).await?;
+    tracing::info!(port = port, "tcpmux httpconnect listener started");
+
+    loop {
+        match listener.accept().await {
+            Ok((conn, peer_addr)) => {
+                tracing::debug!(peer = %peer_addr, "tcpmux connection accepted");
+                let routes = http_routes.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_tcpmux_http_connect_conn(conn, routes, passthrough).await {
+                        tracing::warn!(peer = %peer_addr, error = %e, "tcpmux connection error");
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "tcpmux accept failed");
+            }
+        }
+    }
+}
+
+async fn handle_tcpmux_http_connect_conn<S>(
+    mut conn: S,
+    http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+    passthrough: bool,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 4096];
+    let n = conn.read(&mut buf).await?;
+    if n == 0 {
+        return Ok(());
+    }
+
+    let request = String::from_utf8_lossy(&buf[..n]);
+    let host = parse_connect_host(&request)?;
+
+    tracing::debug!(host = %host, "tcpmux CONNECT request parsed");
+
+    let local_addr = {
+        let routes = http_routes.read().await;
+        if let Some((ip, port)) = routes.route(&host) {
+            format!("{ip}:{port}")
+        } else {
+            tracing::warn!(host = %host, "no tcpmux route found for host");
+            conn.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n").await?;
+            return Ok(());
+        }
+    };
+
+    if passthrough {
+        let local_conn = tokio::net::TcpStream::connect(&local_addr).await?;
+        let mut local_conn_writable = local_conn;
+        local_conn_writable.write_all(&buf[..n]).await?;
+        crate::proxy::join(conn, local_conn_writable).await?;
+    } else {
+        conn.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+        let local_conn = tokio::net::TcpStream::connect(&local_addr).await?;
+        crate::proxy::join(conn, local_conn).await?;
+    }
 
     Ok(())
 }

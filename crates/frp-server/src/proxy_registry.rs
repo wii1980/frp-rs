@@ -300,6 +300,62 @@ impl ProxyRegistry {
         Ok(())
     }
 
+    /// Register a tcpmux HTTP CONNECT proxy with domain-based routing.
+    ///
+    /// The tcpmux proxy uses the shared tcpmux listener on `tcpmux_http_connect_port`
+    /// and routes connections by HTTP CONNECT target host.
+    ///
+    /// # Errors
+    /// Returns error if proxy already exists.
+    #[allow(clippy::missing_errors_doc)]
+    pub async fn register_tcpmux_proxy(
+        &self,
+        name: String,
+        local_ip: String,
+        local_port: i32,
+        custom_domains: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let proxy_name = name.clone();
+
+        if self.proxies.contains_key(&proxy_name) {
+            anyhow::bail!("proxy {proxy_name} already exists");
+        }
+
+        {
+            let mut routes = self.http_routes.write().await;
+            for domain in &custom_domains {
+                routes.add_exact(domain, local_ip.clone(), local_port);
+            }
+        }
+
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let stats = Arc::new(ProxyStats::default());
+
+        let runtime = ProxyRuntime {
+            name: proxy_name.clone(),
+            proxy_type: "tcpmux".to_string(),
+            remote_port: 0,
+            local_ip: local_ip.clone(),
+            local_port,
+            status: ProxyStatus::Running,
+            stats,
+            use_encryption: false,
+            use_compression: false,
+            auth_token: String::new(),
+            shutdown_tx,
+        };
+
+        self.proxies.insert(proxy_name.clone(), runtime);
+
+        tracing::info!(
+            proxy = %proxy_name,
+            domains = ?custom_domains,
+            local_addr = format!("{local_ip}:{local_port}"),
+            "tcpmux httpconnect proxy registered"
+        );
+        Ok(())
+    }
+
     /// Unregister and shutdown a proxy.
     ///
     /// # Errors
