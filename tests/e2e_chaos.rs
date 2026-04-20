@@ -118,21 +118,23 @@ async fn start_echo_server(echo_port: u16) -> tokio::task::JoinHandle<()> {
 
         loop {
             if let Ok((mut stream, _)) = listener.accept().await {
-                let (reader, mut writer) = stream.split();
-                let mut reader = BufReader::new(reader);
-                let mut line = String::new();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.split();
+                    let mut reader = BufReader::new(reader);
+                    let mut line = String::new();
 
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            writer.write_all(line.as_bytes()).await.ok();
-                            writer.flush().await.ok();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let _ = writer.write_all(line.as_bytes()).await;
+                                let _ = writer.flush().await;
+                            }
+                            Err(_) => break,
                         }
-                        Err(_) => break,
                     }
-                }
+                });
             }
         }
     });
