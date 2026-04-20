@@ -27,6 +27,17 @@ fn bin_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+async fn wait_for_port(port: u16) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if TcpStream::connect(format!("127.0.0.1:{port}")).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("port {port} not ready after 5s");
+}
+
 async fn start_frps() -> anyhow::Result<Child> {
     let config = format!(
         r#"
@@ -46,7 +57,7 @@ log.level = "debug"
         .kill_on_drop(true)
         .spawn()?;
 
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    wait_for_port(FRPS_PORT).await;
 
     Ok(child)
 }
@@ -54,7 +65,6 @@ log.level = "debug"
 async fn start_frpc() -> anyhow::Result<Child> {
     let config = format!(
         r#"
-[common]
 server_addr = "127.0.0.1"
 server_port = {FRPS_PORT}
 transport.tcp_mux = false
@@ -147,7 +157,7 @@ async fn test_tcp_proxy_e2e() {
     tracing::info!("frpc started");
 
     tracing::info!("Waiting for proxy to be ready");
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    wait_for_port(PROXY_PORT).await;
 
     let proxy_addr = format!("127.0.0.1:{}", PROXY_PORT);
     tracing::info!(proxy_addr = %proxy_addr, "connecting to proxy");
@@ -189,16 +199,12 @@ async fn test_tcp_proxy_e2e() {
         .await
         .expect("failed to send data");
 
-    let mut response = Vec::new();
-    let result = timeout(
-        Duration::from_secs(3),
-        stream.read_to_end(&mut response),
-    )
-    .await;
+    let mut buf = vec![0u8; 4096];
+    let result = timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
 
     match result {
-        Ok(Ok(_)) => {
-            let response_str = String::from_utf8_lossy(&response);
+        Ok(Ok(n)) if n > 0 => {
+            let response_str = String::from_utf8_lossy(&buf[..n]);
             tracing::info!(response = %response_str.trim(), "received response");
 
             assert_eq!(
@@ -209,6 +215,14 @@ async fn test_tcp_proxy_e2e() {
                 response_str.trim()
             );
             tracing::info!("E2E test passed!");
+        }
+        Ok(Ok(_)) => {
+            tracing::error!("received 0 bytes");
+            frps.kill().await.ok();
+            frpc.kill().await.ok();
+            echo_handle.abort();
+            cleanup_config_files().await;
+            panic!("received 0 bytes from proxy");
         }
         Ok(Err(e)) => {
             tracing::error!(error = %e, "failed to read response");
