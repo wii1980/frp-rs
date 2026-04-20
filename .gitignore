@@ -4,3 +4,5 @@ Cargo.lock
 *.swo
 *~
 .DS_Store
+/*.toml
+e2e-report.html

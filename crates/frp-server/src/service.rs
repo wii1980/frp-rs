@@ -533,7 +533,7 @@ async fn handle_new_proxy(
     pm: &Arc<PortManager>,
     pr: &Arc<ProxyRegistry>,
     vhost_http_port: u16,
-    vhost_https_port: u16,
+    _vhost_https_port: u16,
 ) -> anyhow::Result<()> {
     let new_proxy: msg::NewProxy = serde_json::from_slice(payload)?;
     let proxy_name = new_proxy.proxy_name.clone().unwrap_or_default();

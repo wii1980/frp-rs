@@ -225,7 +225,7 @@ impl Control {
         self.run(&mut reader, &mut writer).await
     }
 
-    /// Login using existing writer (single connection for Login + NewProxy)
+    /// Login using existing writer (single connection for Login + `NewProxy`)
     async fn login_with_writer(
         &mut self,
         writer: &mut tokio::io::BufWriter<impl tokio::io::AsyncWrite + Unpin>,

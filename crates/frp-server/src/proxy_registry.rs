@@ -511,6 +511,7 @@ async fn run_udp_proxy(
 }
 
 /// Run an HTTP proxy server.
+#[allow(dead_code)]
 async fn run_http_proxy(
     name: String,
     listen_addr: String,
@@ -567,6 +568,7 @@ async fn run_http_proxy(
 }
 
 /// Handle vhost HTTP connection - extract Host header and route to appropriate proxy.
+#[allow(dead_code)]
 async fn handle_vhost_http_connection<S>(
     mut client_conn: S,
     http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
