@@ -17,13 +17,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_client_server_message_types() {
-        let mut login = msg::Login::default();
+        let login = msg::Login::default();
         assert!(login.version.is_none());
         
-        let mut ping = msg::Ping::default();
+        let ping = msg::Ping::default();
         assert!(ping.timestamp.is_none());
         
-        let mut new_work_conn = msg::NewWorkConn::default();
+        let new_work_conn = msg::NewWorkConn::default();
         assert!(new_work_conn.timestamp.is_none());
     }
 }

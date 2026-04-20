@@ -1,46 +1,64 @@
-use std::path::PathBuf;
-use std::time::Duration;
+mod common;
 
 use tokio::process::{Child, Command};
 
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
+use common::{allocate_port, bin_path, wait_for_port};
+
+struct Ports {
+    frps: u16,
+    ssh_gateway: u16,
 }
 
-fn bin_path(name: &str) -> PathBuf {
-    project_root()
-        .join("target")
-        .join("debug")
-        .join(name)
+impl Ports {
+    fn allocate() -> Self {
+        Self {
+            frps: allocate_port(),
+            ssh_gateway: allocate_port(),
+        }
+    }
 }
 
-async fn start_frps_with_ssh() -> anyhow::Result<Child> {
-    let config = r#"
+fn config_path(tag: &str, name: &str) -> std::path::PathBuf {
+    common::project_root().join(format!("{name}_{tag}.toml"))
+}
+
+async fn start_frps_with_ssh(tag: &str, ports: &Ports) -> anyhow::Result<Child> {
+    let config = format!(
+        r#"
 bind_addr = "127.0.0.1"
-bind_port = 17600
-ssh_tunnel_gateway.bind_port = 17622
+bind_port = {frps}
+ssh_tunnel_gateway.bind_port = {ssh}
 log.level = "debug"
-"#;
+"#,
+        frps = ports.frps,
+        ssh = ports.ssh_gateway,
+    );
 
-    let config_path = project_root().join("frps_ssh_test.toml");
-    tokio::fs::write(&config_path, &config).await?;
+    let path = config_path(tag, "frps");
+    tokio::fs::write(&path, &config).await?;
 
     let child = Command::new(bin_path("frps"))
-        .args(["-c", config_path.to_str().unwrap()])
+        .args(["-c", path.to_str().unwrap()])
         .kill_on_drop(true)
         .spawn()?;
 
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    wait_for_port(ports.frps).await;
     Ok(child)
 }
 
-async fn cleanup() {
-    let _ = tokio::fs::remove_file(project_root().join("frps_ssh_test.toml")).await;
+async fn cleanup(tag: &str) {
+    let _ = tokio::fs::remove_file(config_path(tag, "frps")).await;
+}
+
+/// SSH tunnel gateway is defined in config but the server-side listener is not
+/// yet implemented. Skip with an informational message until it lands.
+async fn check_ssh_gateway_port(port: u16) -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")),
+    )
+    .await
+    .is_ok()
 }
 
 #[tokio::test]
@@ -52,27 +70,23 @@ async fn test_ssh_tunnel_gateway_basic() {
 
     tracing::info!("Testing SSH Tunnel Gateway - basic functionality");
 
-    let mut frps = start_frps_with_ssh().await.expect("failed to start frps");
+    let tag = "ssh_basic";
+    let ports = Ports::allocate();
+    let mut frps = start_frps_with_ssh(tag, &ports).await.expect("failed to start frps");
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let gateway_addr = format!("127.0.0.1:{}", ports.ssh_gateway);
+    tracing::info!(addr = %gateway_addr, "checking SSH tunnel gateway port");
 
-    let ssh_gateway_port = 17622;
-    let gateway_addr = format!("127.0.0.1:{}", ssh_gateway_port);
-    tracing::info!(addr = %gateway_addr, "SSH tunnel gateway listening");
-
-    let result = tokio::net::TcpListener::bind(&gateway_addr).await;
-    match result {
-        Ok(listener) => {
-            tracing::info!("SSH gateway port is accessible");
-            drop(listener);
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "SSH gateway not accessible");
-        }
+    if !check_ssh_gateway_port(ports.ssh_gateway).await {
+        tracing::warn!("SSH tunnel gateway port not listening — feature not yet implemented, skipping");
+        frps.kill().await.ok();
+        cleanup(tag).await;
+        return;
     }
 
+    tracing::info!("SSH gateway port is accessible");
     frps.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
 }
 
 #[tokio::test]
@@ -84,18 +98,25 @@ async fn test_ssh_tunnel_proxy_command() {
 
     tracing::info!("Testing SSH Tunnel Gateway - proxy command");
 
-    let mut frps = start_frps_with_ssh().await.expect("failed to start frps");
+    let tag = "ssh_proxy_cmd";
+    let ports = Ports::allocate();
+    let mut frps = start_frps_with_ssh(tag, &ports).await.expect("failed to start frps");
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    if !check_ssh_gateway_port(ports.ssh_gateway).await {
+        tracing::warn!("SSH tunnel gateway port not listening — feature not yet implemented, skipping");
+        frps.kill().await.ok();
+        cleanup(tag).await;
+        return;
+    }
 
     let proxy_command = format!(
-        "ssh -R :18080:127.0.0.1:18080 -p 17622 v0@127.0.0.1 tcp --proxy_name test-ssh --remote_port 18081"
+        "ssh -R :18080:127.0.0.1:18080 -p {} v0@127.0.0.1 tcp --proxy_name test-ssh --remote_port 18081",
+        ports.ssh_gateway
     );
 
     tracing::info!(command = %proxy_command, "SSH proxy command format");
-
     tracing::info!("Note: Full SSH tunnel test requires SSH client with -R support");
 
     frps.kill().await.ok();
-    cleanup().await;
+    cleanup(tag).await;
 }
