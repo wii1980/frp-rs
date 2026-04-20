@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use frp_common::BandwidthLimiter;
+    use frp_common::util::limiter::BandwidthLimiter;
 
     #[test]
     fn test_bandwidth_limiter_integration() {
@@ -36,7 +36,7 @@ mod tests {
             let lim = Arc::clone(&limiter);
             let handle = thread::spawn(move || {
                 for _ in 0..100 {
-                    lim.check_and_consume(100);
+                    let _ = lim.check_and_consume(100);
                 }
             });
             handles.push(handle);

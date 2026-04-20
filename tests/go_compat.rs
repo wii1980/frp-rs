@@ -95,7 +95,6 @@ fn generate_rust_client_config(
 
     format!(
         r#"
-[common]
 server_addr = "{server_addr}"
 server_port = {server_port}
 transport.tcp_mux = false
@@ -510,7 +509,7 @@ async fn test_protocol_message_compatibility() {
 
 #[tokio::test]
 #[ignore]
-async fn test_data_integrity_through_proxy_chain() {
+async fn test_data_integrity_through_proxy_chain() -> anyhow::Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")
         .try_init();
@@ -519,7 +518,7 @@ async fn test_data_integrity_through_proxy_chain() {
 
     if !has_go {
         tracing::warn!("Go binaries not found, skipping data integrity test");
-        return;
+        return Ok(());
     }
 
     tracing::info!("Starting data integrity test");
@@ -570,4 +569,6 @@ async fn test_data_integrity_through_proxy_chain() {
     cleanup_config_files().await;
 
     tracing::info!("Data integrity test passed");
+
+    Ok(())
 }
