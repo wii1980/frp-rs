@@ -6,16 +6,56 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-const FRPS_PORT: u16 = 17000;
-const PROXY_PORT: u16 = 17001;
-const ECHO_PORT: u16 = 18080;
-const AUTH_PORT: u16 = 17002;
 const TEST_AUTH_TOKEN: &str = "test_token_12345";
+
+/// Per-test port assignments to avoid conflicts when tests run in parallel.
+struct TestPorts {
+    frps_port: u16,
+    proxy_port: u16,
+    echo_port: u16,
+}
+
+// Each test gets a unique port range to avoid conflicts.
+const PORTS_RUST_SERVER_GO_CLIENT_TCP: TestPorts = TestPorts {
+    frps_port: 17000,
+    proxy_port: 17001,
+    echo_port: 18080,
+};
+
+const PORTS_RUST_SERVER_GO_CLIENT_AUTH: TestPorts = TestPorts {
+    frps_port: 17100,
+    proxy_port: 17101,
+    echo_port: 18180,
+};
+
+const PORTS_GO_SERVER_RUST_CLIENT_TCP: TestPorts = TestPorts {
+    frps_port: 17200,
+    proxy_port: 17201,
+    echo_port: 18280,
+};
+
+const PORTS_GO_SERVER_RUST_CLIENT_AUTH: TestPorts = TestPorts {
+    frps_port: 17300,
+    proxy_port: 17301,
+    echo_port: 18380,
+};
+
+const PORTS_PROTOCOL_COMPAT: TestPorts = TestPorts {
+    frps_port: 17400,
+    proxy_port: 17401,
+    echo_port: 18480,
+};
+
+const PORTS_DATA_INTEGRITY: TestPorts = TestPorts {
+    frps_port: 17500,
+    proxy_port: 17501,
+    echo_port: 18580,
+};
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -36,7 +76,11 @@ fn rust_bin_path(name: &str) -> PathBuf {
 fn go_bin_path(name: &str) -> PathBuf {
     let locations = [
         project_root().join("bin").join(name),
-        project_root().join("..").join("frp").join("bin").join(name),
+        project_root()
+            .join("..")
+            .join("frp-go")
+            .join("bin")
+            .join(name),
         PathBuf::from("/usr/local/bin").join(name),
         PathBuf::from("/usr/bin").join(name),
     ];
@@ -64,7 +108,7 @@ async fn check_go_binary(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn generate_rust_server_config(auth_token: Option<&str>) -> String {
+fn generate_rust_server_config(ports: &TestPorts, auth_token: Option<&str>) -> String {
     let token_line = auth_token
         .map(|t| format!("auth.token = \"{}\"\n", t))
         .unwrap_or_default();
@@ -72,21 +116,19 @@ fn generate_rust_server_config(auth_token: Option<&str>) -> String {
     format!(
         r#"
 bind_addr = "127.0.0.1"
-bind_port = {FRPS_PORT}
+bind_port = {frps_port}
 proxy_bind_addr = "127.0.0.1"
 transport.tcp_mux = false
-transport.tcp_mux_pipelining = false
 {token_line}
 log.level = "info"
-"#
+"#,
+        frps_port = ports.frps_port,
     )
 }
 
 fn generate_rust_client_config(
-    server_addr: &str,
-    server_port: u16,
+    ports: &TestPorts,
     proxy_name: &str,
-    remote_port: u16,
     auth_token: Option<&str>,
 ) -> String {
     let token_line = auth_token
@@ -95,10 +137,10 @@ fn generate_rust_client_config(
 
     format!(
         r#"
-server_addr = "{server_addr}"
+server_addr = "127.0.0.1"
 server_port = {server_port}
 transport.tcp_mux = false
-transport.tcp_mux_pipelining = false
+transport.tls.enable = false
 {token_line}
 log.level = "info"
 
@@ -106,60 +148,72 @@ log.level = "info"
 name = "{proxy_name}"
 type = "tcp"
 local_ip = "127.0.0.1"
-local_port = {ECHO_PORT}
-remote_port = {remote_port}
-"#
+local_port = {echo_port}
+remote_port = {proxy_port}
+"#,
+        server_port = ports.frps_port,
+        echo_port = ports.echo_port,
+        proxy_port = ports.proxy_port,
     )
 }
 
-fn generate_go_server_config(auth_token: Option<&str>) -> String {
+fn generate_go_server_config(ports: &TestPorts, auth_token: Option<&str>) -> String {
     let token_line = auth_token
-        .map(|t| format!("token = {}\n", t))
+        .map(|t| format!("auth.token = \"{}\"\n", t))
         .unwrap_or_default();
 
     format!(
         r#"
-[common]
-bind_addr = 127.0.0.1
-bind_port = {FRPS_PORT}
-proxy_bind_addr = 127.0.0.1
+bindAddr = "127.0.0.1"
+bindPort = {frps_port}
+proxyBindAddr = "127.0.0.1"
+transport.tcpMux = false
 {token_line}
-log_level = info
-"#
+log.level = "info"
+"#,
+        frps_port = ports.frps_port,
     )
 }
 
 fn generate_go_client_config(
-    server_addr: &str,
-    server_port: u16,
+    ports: &TestPorts,
     proxy_name: &str,
-    remote_port: u16,
     auth_token: Option<&str>,
 ) -> String {
     let token_line = auth_token
-        .map(|t| format!("token = {}\n", t))
+        .map(|t| format!("auth.token = \"{}\"\n", t))
         .unwrap_or_default();
 
     format!(
         r#"
-[common]
-server_addr = {server_addr}
-server_port = {server_port}
+serverAddr = "127.0.0.1"
+serverPort = {server_port}
+transport.tcpMux = false
+transport.tls.enable = false
 {token_line}
-log_level = info
+log.level = "info"
 
-[test-{proxy_name}]
-type = tcp
-local_ip = 127.0.0.1
-local_port = {ECHO_PORT}
-remote_port = {remote_port}
-"#
+[[proxies]]
+name = "{proxy_name}"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = {echo_port}
+remotePort = {proxy_port}
+"#,
+        server_port = ports.frps_port,
+        echo_port = ports.echo_port,
+        proxy_port = ports.proxy_port,
     )
 }
 
-async fn start_rust_server(auth_token: Option<&str>) -> anyhow::Result<Child> {
-    let config = generate_rust_server_config(auth_token);
-    let config_path = project_root().join("go_compat_frps_rust.toml");
+fn config_file_tag(ports: &TestPorts) -> String {
+    format!("p{}", ports.frps_port)
+}
+
+async fn start_rust_server(ports: &TestPorts, auth_token: Option<&str>) -> anyhow::Result<Child> {
+    let config = generate_rust_server_config(ports, auth_token);
+    let tag = config_file_tag(ports);
+    let config_path = project_root().join(format!("go_compat_frps_rust_{tag}.toml"));
     tokio::fs::write(&config_path, &config).await?;
 
     let child = Command::new(rust_bin_path("frps"))
@@ -172,18 +226,13 @@ async fn start_rust_server(auth_token: Option<&str>) -> anyhow::Result<Child> {
 }
 
 async fn start_rust_client(
+    ports: &TestPorts,
     proxy_name: &str,
-    remote_port: u16,
     auth_token: Option<&str>,
 ) -> anyhow::Result<Child> {
-    let config = generate_rust_client_config(
-        "127.0.0.1",
-        FRPS_PORT,
-        proxy_name,
-        remote_port,
-        auth_token,
-    );
-    let config_path = project_root().join("go_compat_frpc_rust.toml");
+    let config = generate_rust_client_config(ports, proxy_name, auth_token);
+    let tag = config_file_tag(ports);
+    let config_path = project_root().join(format!("go_compat_frpc_rust_{tag}.toml"));
     tokio::fs::write(&config_path, &config).await?;
 
     let child = Command::new(rust_bin_path("frpc"))
@@ -195,9 +244,10 @@ async fn start_rust_client(
     Ok(child)
 }
 
-async fn start_go_server(auth_token: Option<&str>) -> anyhow::Result<Child> {
-    let config = generate_go_server_config(auth_token);
-    let config_path = project_root().join("go_compat_frps_go.toml");
+async fn start_go_server(ports: &TestPorts, auth_token: Option<&str>) -> anyhow::Result<Child> {
+    let config = generate_go_server_config(ports, auth_token);
+    let tag = config_file_tag(ports);
+    let config_path = project_root().join(format!("go_compat_frps_go_{tag}.toml"));
     tokio::fs::write(&config_path, &config).await?;
 
     let child = Command::new(go_bin_path("frps"))
@@ -210,18 +260,13 @@ async fn start_go_server(auth_token: Option<&str>) -> anyhow::Result<Child> {
 }
 
 async fn start_go_client(
+    ports: &TestPorts,
     proxy_name: &str,
-    remote_port: u16,
     auth_token: Option<&str>,
 ) -> anyhow::Result<Child> {
-    let config = generate_go_client_config(
-        "127.0.0.1",
-        FRPS_PORT,
-        proxy_name,
-        remote_port,
-        auth_token,
-    );
-    let config_path = project_root().join("go_compat_frpc_go.toml");
+    let config = generate_go_client_config(ports, proxy_name, auth_token);
+    let tag = config_file_tag(ports);
+    let config_path = project_root().join(format!("go_compat_frpc_go_{tag}.toml"));
     tokio::fs::write(&config_path, &config).await?;
 
     let child = Command::new(go_bin_path("frpc"))
@@ -233,35 +278,35 @@ async fn start_go_client(
     Ok(child)
 }
 
-async fn start_echo_server() -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    let addr: std::net::SocketAddr = format!("127.0.0.1:{}", ECHO_PORT).parse()?;
+async fn start_echo_server(echo_port: u16) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{echo_port}").parse()?;
 
     let handle = tokio::spawn(async move {
         let listener = TcpListener::bind(addr).await.unwrap();
         tracing::info!(echo_server = %addr, "echo server started");
 
-        if let Ok((mut stream, _)) = listener.accept().await {
-            tracing::info!("echo server: client connected");
-            let (reader, mut writer) = stream.split();
-            let mut reader = BufReader::new(reader);
+        loop {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.split();
+                    let mut reader = BufReader::new(reader);
 
-            loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line).await {
-                    Ok(0) => {
-                        tracing::info!("echo server: connection closed");
-                        break;
+                    loop {
+                        let mut buf = vec![0u8; 4096];
+                        match reader.read(&mut buf).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if writer.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                                if writer.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
                     }
-                    Ok(_) => {
-                        tracing::debug!(received = %line.trim(), "echo server received");
-                        writer.write_all(line.as_bytes()).await.unwrap();
-                        writer.flush().await.unwrap();
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, "echo server read error");
-                        break;
-                    }
-                }
+                });
             }
         }
     });
@@ -270,25 +315,27 @@ async fn start_echo_server() -> anyhow::Result<tokio::task::JoinHandle<()>> {
     Ok(handle)
 }
 
-async fn cleanup_config_files() {
-    let _ = tokio::fs::remove_file(project_root().join("go_compat_frps_rust.toml")).await;
-    let _ = tokio::fs::remove_file(project_root().join("go_compat_frpc_rust.toml")).await;
-    let _ = tokio::fs::remove_file(project_root().join("go_compat_frps_go.toml")).await;
-    let _ = tokio::fs::remove_file(project_root().join("go_compat_frpc_go.toml")).await;
+async fn cleanup_config_files(ports: &TestPorts) {
+    let tag = config_file_tag(ports);
+    let root = project_root();
+    let _ = tokio::fs::remove_file(root.join(format!("go_compat_frps_rust_{tag}.toml"))).await;
+    let _ = tokio::fs::remove_file(root.join(format!("go_compat_frpc_rust_{tag}.toml"))).await;
+    let _ = tokio::fs::remove_file(root.join(format!("go_compat_frps_go_{tag}.toml"))).await;
+    let _ = tokio::fs::remove_file(root.join(format!("go_compat_frpc_go_{tag}.toml"))).await;
 }
 
-async fn test_proxy_data(roundtrip: u16) -> anyhow::Result<()> {
-    let proxy_addr = format!("127.0.0.1:{}", roundtrip);
+async fn test_proxy_data(proxy_port: u16) -> anyhow::Result<()> {
+    let proxy_addr = format!("127.0.0.1:{proxy_port}");
     let mut stream = TcpStream::connect(&proxy_addr).await?;
 
     let test_data = "Go compat test data\r\n";
     stream.write_all(test_data.as_bytes()).await?;
 
-    let mut response = Vec::new();
-    let result = timeout(Duration::from_secs(3), stream.read_to_end(&mut response)).await?;
+    let mut response = vec![0u8; 1024];
+    let result = timeout(Duration::from_secs(5), stream.read(&mut response)).await?;
 
-    result?;
-    let response_str = String::from_utf8_lossy(&response);
+    let n = result?;
+    let response_str = String::from_utf8_lossy(&response[..n]);
     assert_eq!(
         response_str.trim(),
         test_data.trim(),
@@ -312,27 +359,34 @@ async fn test_rust_server_go_client_tcp() {
         return;
     }
 
+    let ports = PORTS_RUST_SERVER_GO_CLIENT_TCP;
     tracing::info!("Starting Rust server with Go client TCP test");
 
-    let mut frps = start_rust_server(None).await.expect("failed to start Rust frps");
+    let mut frps = start_rust_server(&ports, None)
+        .await
+        .expect("failed to start Rust frps");
     tracing::info!("Rust server started");
 
-    let echo_handle = start_echo_server().await.expect("failed to start echo server");
+    let echo_handle = start_echo_server(ports.echo_port)
+        .await
+        .expect("failed to start echo server");
     tracing::info!("Echo server started");
 
-    let mut frpc = start_go_client("test-tcp", PROXY_PORT, None)
+    let mut frpc = start_go_client(&ports, "test-tcp", None)
         .await
         .expect("failed to start Go frpc");
     tracing::info!("Go client started");
 
     tokio::time::sleep(Duration::from_secs(4)).await;
 
-    test_proxy_data(PROXY_PORT).await.expect("proxy test failed");
+    test_proxy_data(ports.proxy_port)
+        .await
+        .expect("proxy test failed");
 
     frpc.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();
-    cleanup_config_files().await;
+    cleanup_config_files(&ports).await;
 
     tracing::info!("Rust server + Go client TCP test passed");
 }
@@ -349,31 +403,34 @@ async fn test_rust_server_go_client_auth() {
         return;
     }
 
+    let ports = PORTS_RUST_SERVER_GO_CLIENT_AUTH;
     tracing::info!("Starting Rust server with Go client auth test");
 
-    let mut frps = start_rust_server(Some(TEST_AUTH_TOKEN))
+    let mut frps = start_rust_server(&ports, Some(TEST_AUTH_TOKEN))
         .await
         .expect("failed to start Rust frps");
     tracing::info!("Rust server with auth started");
 
-    let echo_handle = start_echo_server().await.expect("failed to start echo server");
+    let echo_handle = start_echo_server(ports.echo_port)
+        .await
+        .expect("failed to start echo server");
     tracing::info!("Echo server started");
 
-    let mut frpc = start_go_client("test-auth", PROXY_PORT + 10, Some(TEST_AUTH_TOKEN))
+    let mut frpc = start_go_client(&ports, "test-auth", Some(TEST_AUTH_TOKEN))
         .await
         .expect("failed to start Go frpc");
     tracing::info!("Go client with auth started");
 
     tokio::time::sleep(Duration::from_secs(4)).await;
 
-    test_proxy_data(PROXY_PORT + 10)
+    test_proxy_data(ports.proxy_port)
         .await
         .expect("proxy test failed");
 
     frpc.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();
-    cleanup_config_files().await;
+    cleanup_config_files(&ports).await;
 
     tracing::info!("Rust server + Go client auth test passed");
 }
@@ -390,27 +447,34 @@ async fn test_go_server_rust_client_tcp() {
         return;
     }
 
+    let ports = PORTS_GO_SERVER_RUST_CLIENT_TCP;
     tracing::info!("Starting Go server with Rust client TCP test");
 
-    let mut frps = start_go_server(None).await.expect("failed to start Go frps");
+    let mut frps = start_go_server(&ports, None)
+        .await
+        .expect("failed to start Go frps");
     tracing::info!("Go server started");
 
-    let echo_handle = start_echo_server().await.expect("failed to start echo server");
+    let echo_handle = start_echo_server(ports.echo_port)
+        .await
+        .expect("failed to start echo server");
     tracing::info!("Echo server started");
 
-    let mut frpc = start_rust_client("test-tcp", PROXY_PORT, None)
+    let mut frpc = start_rust_client(&ports, "test-tcp", None)
         .await
         .expect("failed to start Rust frpc");
     tracing::info!("Rust client started");
 
     tokio::time::sleep(Duration::from_secs(4)).await;
 
-    test_proxy_data(PROXY_PORT).await.expect("proxy test failed");
+    test_proxy_data(ports.proxy_port)
+        .await
+        .expect("proxy test failed");
 
     frpc.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();
-    cleanup_config_files().await;
+    cleanup_config_files(&ports).await;
 
     tracing::info!("Go server + Rust client TCP test passed");
 }
@@ -427,31 +491,34 @@ async fn test_go_server_rust_client_auth() {
         return;
     }
 
+    let ports = PORTS_GO_SERVER_RUST_CLIENT_AUTH;
     tracing::info!("Starting Go server with Rust client auth test");
 
-    let mut frps = start_go_server(Some(TEST_AUTH_TOKEN))
+    let mut frps = start_go_server(&ports, Some(TEST_AUTH_TOKEN))
         .await
         .expect("failed to start Go frps");
     tracing::info!("Go server with auth started");
 
-    let echo_handle = start_echo_server().await.expect("failed to start echo server");
+    let echo_handle = start_echo_server(ports.echo_port)
+        .await
+        .expect("failed to start echo server");
     tracing::info!("Echo server started");
 
-    let mut frpc = start_rust_client("test-auth", PROXY_PORT + 10, Some(TEST_AUTH_TOKEN))
+    let mut frpc = start_rust_client(&ports, "test-auth", Some(TEST_AUTH_TOKEN))
         .await
         .expect("failed to start Rust frpc");
     tracing::info!("Rust client with auth started");
 
     tokio::time::sleep(Duration::from_secs(4)).await;
 
-    test_proxy_data(PROXY_PORT + 10)
+    test_proxy_data(ports.proxy_port)
         .await
         .expect("proxy test failed");
 
     frpc.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();
-    cleanup_config_files().await;
+    cleanup_config_files(&ports).await;
 
     tracing::info!("Go server + Rust client auth test passed");
 }
@@ -471,18 +538,25 @@ async fn test_protocol_message_compatibility() {
         return;
     }
 
+    let ports = PORTS_PROTOCOL_COMPAT;
     tracing::info!("Starting protocol message compatibility test");
 
     tracing::info!("Testing Go server understanding Rust client");
 
-    let mut frps = start_go_server(None).await.expect("failed to start Go frps");
-    let echo_handle = start_echo_server().await.expect("failed to start echo server");
-    let mut frpc = start_rust_client("test-proto", AUTH_PORT, None)
+    let mut frps = start_go_server(&ports, None)
+        .await
+        .expect("failed to start Go frps");
+    let echo_handle = start_echo_server(ports.echo_port)
+        .await
+        .expect("failed to start echo server");
+    let mut frpc = start_rust_client(&ports, "test-proto", None)
         .await
         .expect("failed to start Rust frpc");
 
     tokio::time::sleep(Duration::from_secs(4)).await;
-    test_proxy_data(AUTH_PORT).await.expect("protocol test 1 failed");
+    test_proxy_data(ports.proxy_port)
+        .await
+        .expect("protocol test 1 failed");
 
     frpc.kill().await.ok();
     frps.kill().await.ok();
@@ -490,19 +564,25 @@ async fn test_protocol_message_compatibility() {
 
     tracing::info!("Testing Rust server understanding Go client");
 
-    let mut frps = start_rust_server(None).await.expect("failed to start Rust frps");
-    let echo_handle = start_echo_server().await.expect("failed to start echo server");
-    let mut frpc = start_go_client("test-proto", AUTH_PORT, None)
+    let mut frps = start_rust_server(&ports, None)
+        .await
+        .expect("failed to start Rust frps");
+    let echo_handle = start_echo_server(ports.echo_port)
+        .await
+        .expect("failed to start echo server");
+    let mut frpc = start_go_client(&ports, "test-proto", None)
         .await
         .expect("failed to start Go frpc");
 
     tokio::time::sleep(Duration::from_secs(4)).await;
-    test_proxy_data(AUTH_PORT).await.expect("protocol test 2 failed");
+    test_proxy_data(ports.proxy_port)
+        .await
+        .expect("protocol test 2 failed");
 
     frpc.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();
-    cleanup_config_files().await;
+    cleanup_config_files(&ports).await;
 
     tracing::info!("Protocol message compatibility test passed");
 }
@@ -521,11 +601,16 @@ async fn test_data_integrity_through_proxy_chain() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let ports = PORTS_DATA_INTEGRITY;
     tracing::info!("Starting data integrity test");
 
-    let mut frps = start_rust_server(None).await.expect("failed to start Rust frps");
-    let echo_handle = start_echo_server().await.expect("failed to start echo server");
-    let mut frpc = start_go_client("test-integrity", PROXY_PORT, None)
+    let mut frps = start_rust_server(&ports, None)
+        .await
+        .expect("failed to start Rust frps");
+    let echo_handle = start_echo_server(ports.echo_port)
+        .await
+        .expect("failed to start echo server");
+    let mut frpc = start_go_client(&ports, "test-integrity", None)
         .await
         .expect("failed to start Go frpc");
 
@@ -540,16 +625,16 @@ async fn test_data_integrity_through_proxy_chain() -> anyhow::Result<()> {
     ];
 
     for (i, test_data) in test_cases.iter().enumerate() {
-        let proxy_addr = format!("127.0.0.1:{}", PROXY_PORT);
+        let proxy_addr = format!("127.0.0.1:{}", ports.proxy_port);
         let mut stream = TcpStream::connect(&proxy_addr).await?;
 
         stream.write_all(test_data.as_bytes()).await?;
 
-        let mut response = Vec::new();
-        let result = timeout(Duration::from_secs(3), stream.read_to_end(&mut response)).await?;
+        let mut response = vec![0u8; 4096];
+        let result = timeout(Duration::from_secs(5), stream.read(&mut response)).await?;
 
-        result?;
-        let response_str = String::from_utf8_lossy(&response);
+        let n = result?;
+        let response_str = String::from_utf8_lossy(&response[..n]);
 
         assert_eq!(
             response_str.trim(),
@@ -566,7 +651,7 @@ async fn test_data_integrity_through_proxy_chain() -> anyhow::Result<()> {
     frpc.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();
-    cleanup_config_files().await;
+    cleanup_config_files(&ports).await;
 
     tracing::info!("Data integrity test passed");
 
