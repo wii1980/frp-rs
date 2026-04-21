@@ -67,7 +67,10 @@ quinn = { workspace = true }
 tokio-tungstenite = { workspace = true }
 aes = { workspace = true }
 cfb-mode = { workspace = true }
+sha1 = { workspace = true }
 sha2 = { workspace = true }
+hmac = { workspace = true }
+pbkdf2 = { workspace = true }
 md5 = { workspace = true }
 hex = { workspace = true }
 subtle = { workspace = true }
@@ -81,6 +84,7 @@ async-trait = { workspace = true }
 reqwest = { workspace = true }
 tokio-yamux = { workspace = true }
 futures-util = { workspace = true }
+rand = "0.9"
 
 [lints]
 workspace = true

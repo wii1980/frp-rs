@@ -7,7 +7,7 @@ pub mod websocket;
 pub mod yamux;
 
 pub use connector::{Connector, ConnectorFactory, TcpConnector, TlsConnector};
-pub use crypto::{CryptoReader, CryptoWriter};
+pub use crypto::{CryptoReader, CryptoWriter, GoCompatCryptoReader, GoCompatCryptoWriter};
 pub use quic::{QuicBiStream, QuicConnector, QuicListener};
 pub use snappy::{SnappyReader, SnappyWriter};
 pub use tls::{
