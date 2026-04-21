@@ -34,7 +34,7 @@ pub struct ProxyRuntime {
     pub use_encryption: bool,
     pub use_compression: bool,
     pub auth_token: String,
-    /// The run_id of the control connection that owns this proxy.
+    /// The `run_id` of the control connection that owns this proxy.
     /// Populated for TCP proxies registered via work-conn mode.
     pub run_id: Option<String>,
     shutdown_tx: broadcast::Sender<()>,
@@ -450,7 +450,7 @@ impl ProxyRegistry {
         self.proxies.get(name).map(|r| r.value().clone())
     }
 
-    /// Get the run_id of the control that owns the given proxy.
+    /// Get the `run_id` of the control that owns the given proxy.
     #[must_use]
     pub fn get_proxy_run_id(&self, proxy_name: &str) -> Option<String> {
         self.proxies
