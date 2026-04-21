@@ -27,6 +27,31 @@ pub fn allocate_port() -> u16 {
     listener.local_addr().expect("failed to get local addr").port()
 }
 
+/// Tracks zero or more temporary files and removes them all on drop.
+pub struct TempFiles {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFiles {
+    pub fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    /// Register a path for later cleanup.  Returns the same path for convenient chaining.
+    pub fn track(&mut self, path: PathBuf) -> PathBuf {
+        self.paths.push(path.clone());
+        path
+    }
+}
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Wait until a TCP port is accepting connections.
 pub async fn wait_for_port(port: u16) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

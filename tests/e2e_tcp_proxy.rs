@@ -8,7 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-use common::{allocate_port, bin_path, wait_for_port, wait_for_proxy_ready};
+use common::{allocate_port, bin_path, wait_for_port, wait_for_proxy_ready, TempFiles};
 
 #[derive(Debug)]
 struct Ports {
@@ -31,7 +31,7 @@ fn config_path(tag: &str, name: &str) -> std::path::PathBuf {
     common::project_root().join(format!("{name}_{tag}.toml"))
 }
 
-async fn start_frps(tag: &str, ports: &Ports) -> anyhow::Result<Child> {
+async fn start_frps(tag: &str, ports: &Ports, _tmp: &mut TempFiles) -> anyhow::Result<Child> {
     let config = format!(
         r#"
 bind_addr = "127.0.0.1"
@@ -43,6 +43,7 @@ log.level = "debug"
         frps = ports.frps,
     );
     let path = config_path(tag, "frps");
+    _tmp.track(path.clone());
     tokio::fs::write(&path, &config).await?;
 
     let child = Command::new(bin_path("frps"))
@@ -54,7 +55,7 @@ log.level = "debug"
     Ok(child)
 }
 
-async fn start_frpc(tag: &str, ports: &Ports) -> anyhow::Result<Child> {
+async fn start_frpc(tag: &str, ports: &Ports, _tmp: &mut TempFiles) -> anyhow::Result<Child> {
     let config = format!(
         r#"
 server_addr = "127.0.0.1"
@@ -74,6 +75,7 @@ remote_port = {proxy}
         proxy = ports.proxy,
     );
     let path = config_path(tag, "frpc");
+    _tmp.track(path.clone());
     tokio::fs::write(&path, &config).await?;
 
     let child = Command::new(bin_path("frpc"))
@@ -127,11 +129,6 @@ async fn start_echo_server(echo_port: u16) -> anyhow::Result<tokio::task::JoinHa
     Ok(handle)
 }
 
-async fn cleanup(tag: &str) {
-    let _ = tokio::fs::remove_file(config_path(tag, "frps")).await;
-    let _ = tokio::fs::remove_file(config_path(tag, "frpc")).await;
-}
-
 #[tokio::test]
 #[ignore]
 async fn test_tcp_proxy_e2e() {
@@ -139,13 +136,14 @@ async fn test_tcp_proxy_e2e() {
         .with_env_filter("info")
         .try_init();
 
+    let mut _tmp = TempFiles::new();
     let tag = "tcp_proxy_e2e";
     let ports = Ports::allocate();
     tracing::info!(?ports, "Starting E2E TCP proxy test");
 
-    let mut frps = start_frps(tag, &ports).await.expect("failed to start frps");
+    let mut frps = start_frps(tag, &ports, &mut _tmp).await.expect("failed to start frps");
     let echo_handle = start_echo_server(ports.echo).await.expect("failed to start echo server");
-    let mut frpc = start_frpc(tag, &ports).await.expect("failed to start frpc");
+    let mut frpc = start_frpc(tag, &ports, &mut _tmp).await.expect("failed to start frpc");
 
     let proxy_addr = format!("127.0.0.1:{}", ports.proxy);
     tracing::info!(proxy_addr = %proxy_addr, "connecting to proxy");
@@ -166,7 +164,6 @@ async fn test_tcp_proxy_e2e() {
             frps.kill().await.ok();
             frpc.kill().await.ok();
             echo_handle.abort();
-            cleanup(tag).await;
             panic!("failed to connect to proxy: {}", e);
         }
         Err(_) => {
@@ -174,7 +171,6 @@ async fn test_tcp_proxy_e2e() {
             frps.kill().await.ok();
             frpc.kill().await.ok();
             echo_handle.abort();
-            cleanup(tag).await;
             panic!("connection timeout");
         }
     };
@@ -209,7 +205,6 @@ async fn test_tcp_proxy_e2e() {
             frps.kill().await.ok();
             frpc.kill().await.ok();
             echo_handle.abort();
-            cleanup(tag).await;
             panic!("received 0 bytes from proxy");
         }
         Ok(Err(e)) => {
@@ -217,7 +212,6 @@ async fn test_tcp_proxy_e2e() {
             frps.kill().await.ok();
             frpc.kill().await.ok();
             echo_handle.abort();
-            cleanup(tag).await;
             panic!("failed to read response: {}", e);
         }
         Err(_) => {
@@ -225,7 +219,6 @@ async fn test_tcp_proxy_e2e() {
             frps.kill().await.ok();
             frpc.kill().await.ok();
             echo_handle.abort();
-            cleanup(tag).await;
             panic!("response timeout");
         }
     }
@@ -235,7 +228,6 @@ async fn test_tcp_proxy_e2e() {
     frpc.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();
-    cleanup(tag).await;
 
     tracing::info!("E2E TCP proxy test completed successfully");
 }

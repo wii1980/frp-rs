@@ -8,7 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-use common::{allocate_port, bin_path, wait_for_http_proxy_ready, wait_for_port};
+use common::{allocate_port, bin_path, wait_for_http_proxy_ready, wait_for_port, TempFiles};
 
 struct Ports {
     frps: u16,
@@ -30,7 +30,7 @@ fn config_path(tag: &str, name: &str) -> std::path::PathBuf {
     common::project_root().join(format!("{name}_{tag}.toml"))
 }
 
-async fn start_frps(tag: &str, ports: &Ports) -> anyhow::Result<Child> {
+async fn start_frps(tag: &str, ports: &Ports, _tmp: &mut TempFiles) -> anyhow::Result<Child> {
     let config = format!(
         r#"
 bind_addr = "127.0.0.1"
@@ -42,6 +42,7 @@ log.level = "debug"
         vhost = ports.vhost,
     );
     let path = config_path(tag, "frps");
+    _tmp.track(path.clone());
     tokio::fs::write(&path, &config).await?;
 
     let child = Command::new(bin_path("frps"))
@@ -53,7 +54,13 @@ log.level = "debug"
     Ok(child)
 }
 
-async fn start_frpc(tag: &str, proxy_name: &str, domain: &str, ports: &Ports) -> anyhow::Result<Child> {
+async fn start_frpc(
+    tag: &str,
+    proxy_name: &str,
+    domain: &str,
+    ports: &Ports,
+    _tmp: &mut TempFiles,
+) -> anyhow::Result<Child> {
     let config = format!(
         r#"
 server_addr = "127.0.0.1"
@@ -71,6 +78,7 @@ custom_domains = ["{domain}"]
         echo = ports.echo,
     );
     let path = config_path(tag, "frpc");
+    _tmp.track(path.clone());
     tokio::fs::write(&path, &config).await?;
 
     let child = Command::new(bin_path("frpc"))
@@ -107,25 +115,23 @@ async fn start_http_server(echo_port: u16) -> anyhow::Result<tokio::task::JoinHa
     Ok(handle)
 }
 
-async fn cleanup(tag: &str) {
-    let _ = tokio::fs::remove_file(config_path(tag, "frps")).await;
-    let _ = tokio::fs::remove_file(config_path(tag, "frpc")).await;
-}
-
 #[tokio::test]
 #[ignore]
 async fn test_http_proxy_basic() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("info")
-        .try_init();
+    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
     tracing::info!("Starting HTTP proxy E2E test");
 
+    let mut _tmp = TempFiles::new();
     let tag = "http_basic";
     let ports = Ports::allocate();
-    let mut frps = start_frps(tag, &ports).await.expect("failed to start frps");
-    let http_handle = start_http_server(ports.echo).await.expect("failed to start HTTP server");
-    let mut frpc = start_frpc(tag, "test-http", "test.example.com", &ports)
+    let mut frps = start_frps(tag, &ports, &mut _tmp)
+        .await
+        .expect("failed to start frps");
+    let http_handle = start_http_server(ports.echo)
+        .await
+        .expect("failed to start HTTP server");
+    let mut frpc = start_frpc(tag, "test-http", "test.example.com", &ports, &mut _tmp)
         .await
         .expect("failed to start frpc");
 
@@ -148,27 +154,41 @@ async fn test_http_proxy_basic() {
     frps.kill().await.ok();
     frpc.kill().await.ok();
     http_handle.abort();
-    cleanup(tag).await;
 }
 
 #[tokio::test]
 #[ignore]
 async fn test_http_proxy_multiple_domains() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("info")
-        .try_init();
+    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
+    let mut _tmp = TempFiles::new();
     let tag = "http_multi";
     let ports = Ports::allocate();
-    let mut frps = start_frps(tag, &ports).await.expect("failed to start frps");
-    let http_handle = start_http_server(ports.echo).await.expect("failed to start HTTP server");
+    let mut frps = start_frps(tag, &ports, &mut _tmp)
+        .await
+        .expect("failed to start frps");
+    let http_handle = start_http_server(ports.echo)
+        .await
+        .expect("failed to start HTTP server");
 
-    let mut frpc1 = start_frpc("http_multi_a", "test-http-1", "a.example.com", &ports)
-        .await
-        .expect("failed to start frpc1");
-    let mut frpc2 = start_frpc("http_multi_b", "test-http-2", "b.example.com", &ports)
-        .await
-        .expect("failed to start frpc2");
+    let mut frpc1 = start_frpc(
+        "http_multi_a",
+        "test-http-1",
+        "a.example.com",
+        &ports,
+        &mut _tmp,
+    )
+    .await
+    .expect("failed to start frpc1");
+    let mut frpc2 = start_frpc(
+        "http_multi_b",
+        "test-http-2",
+        "b.example.com",
+        &ports,
+        &mut _tmp,
+    )
+    .await
+    .expect("failed to start frpc2");
 
     tracing::info!("Testing multiple domain routing");
 
@@ -210,25 +230,31 @@ async fn test_http_proxy_multiple_domains() {
     frpc1.kill().await.ok();
     frpc2.kill().await.ok();
     http_handle.abort();
-    cleanup(tag).await;
-    cleanup("http_multi_a").await;
-    cleanup("http_multi_b").await;
 }
 
 #[tokio::test]
 #[ignore]
 async fn test_http_proxy_with_custom_headers() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("info")
-        .try_init();
+    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
+    let mut _tmp = TempFiles::new();
     let tag = "http_headers";
     let ports = Ports::allocate();
-    let mut frps = start_frps(tag, &ports).await.expect("failed to start frps");
-    let http_handle = start_http_server(ports.echo).await.expect("failed to start HTTP server");
-    let mut frpc = start_frpc(tag, "test-http-headers", "header.test.com", &ports)
+    let mut frps = start_frps(tag, &ports, &mut _tmp)
         .await
-        .expect("failed to start frpc");
+        .expect("failed to start frps");
+    let http_handle = start_http_server(ports.echo)
+        .await
+        .expect("failed to start HTTP server");
+    let mut frpc = start_frpc(
+        tag,
+        "test-http-headers",
+        "header.test.com",
+        &ports,
+        &mut _tmp,
+    )
+    .await
+    .expect("failed to start frpc");
 
     let mut stream = TcpStream::connect(format!("127.0.0.1:{}", ports.vhost))
         .await
@@ -249,5 +275,4 @@ async fn test_http_proxy_with_custom_headers() {
     frps.kill().await.ok();
     frpc.kill().await.ok();
     http_handle.abort();
-    cleanup(tag).await;
 }
