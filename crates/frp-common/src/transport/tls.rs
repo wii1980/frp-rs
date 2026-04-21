@@ -31,6 +31,10 @@ pub fn new_server_tls_config(
         .map_err(|e| e.to_string())
 }
 
+/// Generate a client TLS config from cert/key/CA files.
+///
+/// # Errors
+/// Returns error string if cert/key/CA files cannot be read or parsed.
 pub fn new_client_tls_config(
     cert_path: Option<&str>,
     key_path: Option<&str>,
