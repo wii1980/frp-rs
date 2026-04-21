@@ -7,6 +7,7 @@ use frp_common::config::common::AuthMethod;
 use frp_common::msg;
 use frp_common::transport::Connector;
 use frp_common::transport::connector::AsyncStream;
+use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter};
 use crate::event::{Event, EventSender};
 use crate::proxy_manager::ProxyManager;
 use crate::proxy_wrapper::ProxyWrapper;
@@ -209,12 +210,19 @@ impl Control {
 
     async fn login_and_run(&mut self) -> anyhow::Result<()> {
         let stream = self.connect_to_server().await?;
-        let (reader, writer) = tokio::io::split(stream);
-        let mut reader = tokio::io::BufReader::new(reader);
-        let mut writer = tokio::io::BufWriter::new(writer);
+        // Use raw split halves during login so no bytes are buffered past the
+        // LoginResp; after login we wrap the streams with Go-compatible crypto.
+        let (mut reader, mut writer) = tokio::io::split(stream);
 
         self.login_with_writer(&mut writer, &mut reader).await?;
         self.emit_event(Event::connection_restored());
+
+        // Go frps switches the control connection to AES-128-CFB right after
+        // sending LoginResp (for non-ssh-tunnel clients, which is our case).
+        // Mirror that behavior here so subsequent messages are encrypted.
+        let token = self.config.auth.token.clone();
+        let mut reader = GoCompatCryptoReader::new(reader, &token);
+        let mut writer = GoCompatCryptoWriter::new(writer, &token);
 
         let proxy_manager = self.proxy_manager.read().await;
         for proxy in proxy_manager.list() {
@@ -228,8 +236,8 @@ impl Control {
     /// Login using existing writer (single connection for Login + `NewProxy`)
     async fn login_with_writer(
         &mut self,
-        writer: &mut tokio::io::BufWriter<impl tokio::io::AsyncWrite + Unpin>,
-        reader: &mut tokio::io::BufReader<impl tokio::io::AsyncRead + Unpin>,
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        reader: &mut (impl tokio::io::AsyncRead + Unpin),
     ) -> anyhow::Result<()> {
         let mut login = msg::Login {
             version: Some("0.1.0".into()),
@@ -260,6 +268,7 @@ impl Control {
             anyhow::bail!("login failed: {err}");
         }
 
+        self.run_id = resp.run_id.unwrap_or_default();
         tracing::info!(run_id = %self.run_id, "login successful");
         Ok(())
     }

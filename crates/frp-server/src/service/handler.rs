@@ -4,6 +4,8 @@ use frp_common::auth;
 use frp_common::msg;
 use frp_common::transport::tls as tls_transport;
 use frp_common::transport::QuicListener;
+use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter};
+use crate::control::OutMsg;
 use crate::control_manager::ControlManager;
 use crate::nat_hole::NatHoleCoordinator;
 use crate::port_manager::PortManager;
@@ -19,6 +21,7 @@ pub(super) async fn handle_control_connection(
     nat_hole: Arc<NatHoleCoordinator>,
     vhost_http_port: u16,
     vhost_https_port: u16,
+    token: String,
 ) -> anyhow::Result<()> {
     if !disable_custom_tls_first_byte {
         match tls_transport::peek_tls_first_byte(&mut stream).await {
@@ -37,7 +40,81 @@ pub(super) async fn handle_control_connection(
         }
     }
 
-    handle_generic_control_connection(stream, cm, pm, pr, verifier, nat_hole, vhost_http_port, vhost_https_port).await
+    // After TLS consumption, peek the first byte of the FRP message header.
+    // A new incoming TCP connection can either start a control session (Login,
+    // `b'o'`) or be a work connection the client opens in response to a
+    // previously-sent `ReqWorkConn` (NewWorkConn, `b'w'`).
+    let first_byte = match peek_first_byte(&stream).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::debug!(error = %e, "failed to peek control conn first byte");
+            return Ok(());
+        }
+    };
+
+    match first_byte {
+        msg::TYPE_NEW_WORK_CONN => {
+            handle_incoming_work_conn(stream, cm).await
+        }
+        _ => {
+            handle_generic_control_connection(
+                stream, cm, pm, pr, verifier, nat_hole,
+                vhost_http_port, vhost_https_port, token,
+            ).await
+        }
+    }
+}
+
+/// Peek a single byte from a TCP stream without consuming it.
+async fn peek_first_byte(stream: &tokio::net::TcpStream) -> std::io::Result<u8> {
+    let mut buf = [0u8; 1];
+    loop {
+        stream.readable().await?;
+        match stream.peek(&mut buf).await {
+            Ok(1) => return Ok(buf[0]),
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "peer closed before sending any data",
+                ));
+            }
+            Ok(_) => {}
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Handle a work connection opened by the client in response to a prior
+/// `ReqWorkConn`. The client sends a plaintext [`msg::NewWorkConn`] as the
+/// first message, then we hand the raw stream over to the control it belongs
+/// to so that a waiting proxy runner can bridge it with an external user conn.
+async fn handle_incoming_work_conn(
+    mut stream: tokio::net::TcpStream,
+    cm: Arc<ControlManager>,
+) -> anyhow::Result<()> {
+    let (msg_type, payload) = msg::read_raw(&mut stream).await?;
+    if msg_type != msg::TYPE_NEW_WORK_CONN {
+        anyhow::bail!("expected NewWorkConn, got type {msg_type:#x}");
+    }
+    let new_work_conn: msg::NewWorkConn = serde_json::from_slice(&payload)?;
+    let client_run_id = new_work_conn.run_id.clone().unwrap_or_default();
+
+    tracing::info!(run_id = %client_run_id, "new work connection");
+
+    let control = match cm.get(&client_run_id) {
+        Some(c) => c,
+        None => {
+            tracing::warn!(run_id = %client_run_id, "no control found for work conn");
+            return Ok(());
+        }
+    };
+
+    let ctrl = control.read().await;
+    if let Err(e) = ctrl.deliver_work_conn(stream) {
+        tracing::warn!(run_id = %client_run_id, error = %e, "failed to deliver work conn");
+    }
+    Ok(())
 }
 
 /// Handle a generic control connection with full message loop (for both TCP and QUIC).
@@ -50,13 +127,14 @@ async fn handle_generic_control_connection<S>(
     nat_hole: Arc<NatHoleCoordinator>,
     vhost_http_port: u16,
     vhost_https_port: u16,
+    token: String,
 ) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let (reader, writer) = tokio::io::split(stream);
-    let mut reader = tokio::io::BufReader::new(reader);
-    let mut writer = tokio::io::BufWriter::new(writer);
+    // Use raw split halves so we do not over-read past LoginResp. After login,
+    // the control channel switches to AES-128-CFB (matching Go frps behavior).
+    let (mut reader, mut writer) = tokio::io::split(stream);
 
     let (msg_type, payload) = msg::read_raw(&mut reader).await?;
     if msg_type != msg::TYPE_LOGIN {
@@ -64,7 +142,7 @@ where
     }
 
     let login: msg::Login = serde_json::from_slice(&payload)?;
-    
+
     if let Err(e) = verifier.verify_login(&login) {
         let resp = msg::LoginResp {
             version: Some("0.1.0".into()),
@@ -83,7 +161,17 @@ where
     );
 
     let run_id = uuid::Uuid::new_v4().to_string();
-    let mut control = crate::control::Control::new(login.clone());
+
+    let (msg_tx, msg_rx) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
+    let (work_conn_tx, work_conn_rx) =
+        tokio::sync::mpsc::unbounded_channel::<tokio::net::TcpStream>();
+
+    let mut control = crate::control::Control::new(
+        login.clone(),
+        msg_tx,
+        work_conn_tx,
+        work_conn_rx,
+    );
     control.run_id = run_id.clone();
 
     cm.add(control);
@@ -96,7 +184,17 @@ where
     };
     msg::write_msg(&mut writer, msg::TYPE_LOGIN_RESP, &resp).await?;
 
-    let result = message_loop(&mut reader, &mut writer, &run_id, &cm, &pm, &pr, &verifier, &nat_hole, vhost_http_port, vhost_https_port).await;
+    // Go frps switches the control connection to AES-128-CFB immediately
+    // after sending the plaintext LoginResp (see Go server/control.go). Mirror
+    // that behavior here so the Go client can talk to us.
+    let mut reader = GoCompatCryptoReader::new(reader, &token);
+    let mut writer = GoCompatCryptoWriter::new(writer, &token);
+
+    let result = message_loop(
+        &mut reader, &mut writer, msg_rx, &run_id, &cm, &pm, &pr, &verifier, &nat_hole,
+        vhost_http_port, vhost_https_port,
+    )
+    .await;
 
     cm.del(&run_id);
     tracing::info!(run_id = %run_id, "control deregistered");
@@ -134,9 +232,10 @@ pub(super) async fn run_quic_listener(
             AuthMethod::Token => Arc::new(auth::TokenAuth::new(additional_scopes.clone(), token.clone())),
             AuthMethod::Oidc => Arc::new(auth::AlwaysPass),
         };
+        let tok = token.clone();
 
         tokio::spawn(async move {
-            if let Err(e) = handle_generic_control_connection(stream, cm, pm, pr, verifier, nat_hole, vhost_http_port, vhost_https_port).await {
+            if let Err(e) = handle_generic_control_connection(stream, cm, pm, pr, verifier, nat_hole, vhost_http_port, vhost_https_port, tok).await {
                 tracing::error!(error = %e, "QUIC stream connection error");
             }
         });
@@ -144,9 +243,16 @@ pub(super) async fn run_quic_listener(
 }
 
 /// Main message loop after successful login.
+///
+/// Runs two concurrent pipelines over the same control connection:
+/// 1. inbound: decoding messages from the client
+/// 2. outbound: honoring [`OutMsg`] requests coming from other tasks (e.g.
+///    proxy runners asking the client to open a new work connection).
+#[allow(clippy::too_many_arguments)]
 async fn message_loop(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    mut msg_rx: tokio::sync::mpsc::UnboundedReceiver<OutMsg>,
     run_id: &str,
     cm: &Arc<ControlManager>,
     pm: &Arc<PortManager>,
@@ -157,47 +263,61 @@ async fn message_loop(
     vhost_https_port: u16,
 ) -> anyhow::Result<()> {
     loop {
-        let (msg_type, payload) = match msg::read_raw(reader).await {
-            Ok(v) => v,
-            Err(e) => {
-                // Check for EOF (connection closed)
-                if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
-                    if io_err.kind() == std::io::ErrorKind::UnexpectedEof {
-                        tracing::info!(run_id = %run_id, "connection closed by client");
+        tokio::select! {
+            biased;
+
+            out = msg_rx.recv() => {
+                match out {
+                    Some(OutMsg::ReqWorkConn) => {
+                        msg::write_msg(writer, msg::TYPE_REQ_WORK_CONN, &msg::ReqWorkConn {}).await?;
+                    }
+                    None => {
+                        // All senders dropped (control teardown initiated).
                         return Ok(());
                     }
                 }
-                return Err(e);
             }
-        };
 
-        match msg_type {
-            msg::TYPE_PING => {
-                handle_ping(&payload, writer, verifier).await?;
-            }
-            msg::TYPE_NEW_PROXY => {
-                handle_new_proxy(&payload, writer, run_id, cm, pm, pr, vhost_http_port, vhost_https_port).await?;
-            }
-            msg::TYPE_CLOSE_PROXY => {
-                handle_close_proxy(&payload, writer, run_id, cm, pm, pr).await?;
-            }
-            msg::TYPE_NEW_WORK_CONN => {
-                handle_new_work_conn(&payload, run_id, cm, pr)?;
-            }
-            msg::TYPE_NEW_VISITOR_CONN => {
-                handle_new_visitor_conn(&payload, writer, run_id, cm, pr).await?;
-            }
-            msg::TYPE_NAT_HOLE_VISITOR => {
-                handle_nat_hole_visitor(&payload, writer, nat_hole).await?;
-            }
-            msg::TYPE_NAT_HOLE_CLIENT => {
-                handle_nat_hole_client(&payload, writer, nat_hole).await?;
-            }
-            msg::TYPE_NAT_HOLE_REPORT => {
-                handle_nat_hole_report(&payload, writer, nat_hole).await?;
-            }
-            _ => {
-                tracing::warn!(run_id = %run_id, msg_type, "unexpected message type");
+            incoming = msg::read_raw(reader) => {
+                let (msg_type, payload) = match incoming {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+                            if io_err.kind() == std::io::ErrorKind::UnexpectedEof {
+                                tracing::info!(run_id = %run_id, "connection closed by client");
+                                return Ok(());
+                            }
+                        }
+                        return Err(e);
+                    }
+                };
+
+                match msg_type {
+                    msg::TYPE_PING => {
+                        handle_ping(&payload, writer, verifier).await?;
+                    }
+                    msg::TYPE_NEW_PROXY => {
+                        handle_new_proxy(&payload, writer, run_id, cm, pm, pr, vhost_http_port, vhost_https_port).await?;
+                    }
+                    msg::TYPE_CLOSE_PROXY => {
+                        handle_close_proxy(&payload, writer, run_id, cm, pm, pr).await?;
+                    }
+                    msg::TYPE_NEW_VISITOR_CONN => {
+                        handle_new_visitor_conn(&payload, writer, run_id, cm, pr).await?;
+                    }
+                    msg::TYPE_NAT_HOLE_VISITOR => {
+                        handle_nat_hole_visitor(&payload, writer, nat_hole).await?;
+                    }
+                    msg::TYPE_NAT_HOLE_CLIENT => {
+                        handle_nat_hole_client(&payload, writer, nat_hole).await?;
+                    }
+                    msg::TYPE_NAT_HOLE_REPORT => {
+                        handle_nat_hole_report(&payload, writer, nat_hole).await?;
+                    }
+                    _ => {
+                        tracing::warn!(run_id = %run_id, msg_type, "unexpected message type on control channel");
+                    }
+                }
             }
         }
     }
@@ -301,6 +421,8 @@ async fn handle_new_proxy(
                     local_ip,
                     local_port,
                     remote_port,
+                    run_id.to_string(),
+                    cm.clone(),
                 ).await
             }
             "udp" if remote_port > 0 => {
@@ -426,27 +548,6 @@ async fn handle_close_proxy(
     Ok(())
 }
 
-/// Handle `NewWorkConn` message - register a new work connection.
-fn handle_new_work_conn(
-    payload: &[u8],
-    run_id: &str,
-    cm: &Arc<ControlManager>,
-    _pr: &Arc<ProxyRegistry>,
-) -> anyhow::Result<()> {
-    let new_work_conn: msg::NewWorkConn = serde_json::from_slice(payload)?;
-
-    tracing::info!(
-        run_id = %run_id,
-        client_run_id = ?new_work_conn.run_id,
-        "new work connection"
-    );
-
-    if let Some(_control) = cm.get(run_id) {
-        tracing::info!("work connection registered");
-    }
-
-    Ok(())
-}
 
 /// Handle `NewVisitorConn` message.
 async fn handle_new_visitor_conn(
@@ -561,7 +662,7 @@ mod tests {
             user: Some("test-user".into()),
             ..Default::default()
         };
-        let control = crate::control::Control::new(login);
+        let control = crate::control::Control::new_for_tests(login);
         cm.add(control);
 
         let new_proxy = msg::NewProxy {
@@ -603,7 +704,7 @@ mod tests {
             run_id: Some("test-run-id".into()),
             ..Default::default()
         };
-        let control = crate::control::Control::new(login);
+        let control = crate::control::Control::new_for_tests(login);
         cm.add(control);
 
         // Acquire the port first
@@ -661,7 +762,7 @@ mod tests {
             run_id: Some("test-run-id".into()),
             ..Default::default()
         };
-        let mut control = crate::control::Control::new(login);
+        let mut control = crate::control::Control::new_for_tests(login);
         control.add_proxy_port("test-proxy".into(), 8080);
         cm.add(control);
 
@@ -682,30 +783,6 @@ mod tests {
 
         // Verify port is released
         assert!(pm.is_available(8080));
-    }
-
-    #[tokio::test]
-    async fn test_handle_new_work_conn() {
-        let cm = Arc::new(ControlManager::new());
-        let pr = Arc::new(ProxyRegistry::new());
-
-        // Register a control
-        let login = msg::Login {
-            run_id: Some("test-run-id".into()),
-            ..Default::default()
-        };
-        let control = crate::control::Control::new(login);
-        cm.add(control);
-
-        let new_work_conn = msg::NewWorkConn {
-            run_id: Some("client-run-id".into()),
-            privilege_key: None,
-            timestamp: Some(chrono::Utc::now().timestamp()),
-        };
-        let payload = serde_json::to_vec(&new_work_conn).unwrap();
-
-        handle_new_work_conn(&payload, "test-run-id", &cm, &pr)
-            .unwrap();
     }
 
     #[tokio::test]

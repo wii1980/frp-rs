@@ -66,11 +66,67 @@ fn project_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Strip HTTP/SOCKS proxy env vars so Go frpc/frps directly talk to 127.0.0.1.
+///
+/// Some sandboxes (including Cursor's) set `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`,
+/// which Go's frp will honor when dialing the server, breaking loopback tests.
+fn clear_proxy_env(cmd: &mut Command) {
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "SOCKS_PROXY",
+        "SOCKS5_PROXY",
+        "socks_proxy",
+        "socks5_proxy",
+    ] {
+        cmd.env_remove(key);
+    }
+}
+
 fn rust_bin_path(name: &str) -> PathBuf {
+    ensure_rust_binaries_built();
+    // Honor CARGO_TARGET_DIR if set (sandboxed builds may redirect the target dir).
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        let candidate = PathBuf::from(target_dir).join("debug").join(name);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
     project_root()
         .join("target")
         .join("debug")
         .join(name)
+}
+
+/// Build the `frps`/`frpc` binaries the tests rely on.
+///
+/// `cargo test --test go_compat` by itself does NOT rebuild these bin targets;
+/// it only recompiles the test binary. If the sources for frp-server or
+/// frp-client were changed after the last `cargo build`, the tests would pick
+/// up stale binaries and silently exercise outdated protocol behavior, which
+/// is extremely confusing to debug (it looks like intermittent interop bugs).
+/// To avoid that, run a single synchronous `cargo build` the first time any
+/// test needs a Rust binary and cache the outcome for the rest of the run.
+fn ensure_rust_binaries_built() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        tracing::info!("building rust frps/frpc binaries before go_compat tests");
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let status = std::process::Command::new(cargo)
+            .args(["build", "--bin", "frps", "--bin", "frpc"])
+            .current_dir(project_root())
+            .status();
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => panic!("cargo build frps/frpc failed with status {s}"),
+            Err(e) => panic!("failed to invoke cargo build: {e}"),
+        }
+    });
 }
 
 fn go_bin_path(name: &str) -> PathBuf {
@@ -216,10 +272,12 @@ async fn start_rust_server(ports: &TestPorts, auth_token: Option<&str>) -> anyho
     let config_path = project_root().join(format!("go_compat_frps_rust_{tag}.toml"));
     tokio::fs::write(&config_path, &config).await?;
 
-    let child = Command::new(rust_bin_path("frps"))
-        .args(["-c", config_path.to_str().unwrap()])
+    let mut cmd = Command::new(rust_bin_path("frps"));
+    cmd.args(["-c", config_path.to_str().unwrap()])
         .kill_on_drop(true)
-        .spawn()?;
+        .env("RUST_LOG", "info");
+    clear_proxy_env(&mut cmd);
+    let child = cmd.spawn()?;
 
     tokio::time::sleep(Duration::from_millis(1500)).await;
     Ok(child)
@@ -235,10 +293,12 @@ async fn start_rust_client(
     let config_path = project_root().join(format!("go_compat_frpc_rust_{tag}.toml"));
     tokio::fs::write(&config_path, &config).await?;
 
-    let child = Command::new(rust_bin_path("frpc"))
-        .args(["-c", config_path.to_str().unwrap()])
+    let mut cmd = Command::new(rust_bin_path("frpc"));
+    cmd.args(["-c", config_path.to_str().unwrap()])
         .kill_on_drop(true)
-        .spawn()?;
+        .env("RUST_LOG", "info");
+    clear_proxy_env(&mut cmd);
+    let child = cmd.spawn()?;
 
     tokio::time::sleep(Duration::from_millis(500)).await;
     Ok(child)
@@ -250,10 +310,10 @@ async fn start_go_server(ports: &TestPorts, auth_token: Option<&str>) -> anyhow:
     let config_path = project_root().join(format!("go_compat_frps_go_{tag}.toml"));
     tokio::fs::write(&config_path, &config).await?;
 
-    let child = Command::new(go_bin_path("frps"))
-        .args(["-c", config_path.to_str().unwrap()])
-        .kill_on_drop(true)
-        .spawn()?;
+    let mut cmd = Command::new(go_bin_path("frps"));
+    cmd.args(["-c", config_path.to_str().unwrap()]).kill_on_drop(true);
+    clear_proxy_env(&mut cmd);
+    let child = cmd.spawn()?;
 
     tokio::time::sleep(Duration::from_millis(1500)).await;
     Ok(child)
@@ -269,10 +329,10 @@ async fn start_go_client(
     let config_path = project_root().join(format!("go_compat_frpc_go_{tag}.toml"));
     tokio::fs::write(&config_path, &config).await?;
 
-    let child = Command::new(go_bin_path("frpc"))
-        .args(["-c", config_path.to_str().unwrap()])
-        .kill_on_drop(true)
-        .spawn()?;
+    let mut cmd = Command::new(go_bin_path("frpc"));
+    cmd.args(["-c", config_path.to_str().unwrap()]).kill_on_drop(true);
+    clear_proxy_env(&mut cmd);
+    let child = cmd.spawn()?;
 
     tokio::time::sleep(Duration::from_millis(500)).await;
     Ok(child)

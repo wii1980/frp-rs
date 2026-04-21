@@ -5,6 +5,7 @@ use std::sync::Arc;
 use dashmap::DashMap;
 use tokio::sync::broadcast;
 
+use crate::control_manager::ControlManager;
 use crate::proxy::ProxyStats;
 use crate::vhost;
 
@@ -73,11 +74,12 @@ impl ProxyRegistry {
         local_ip: String,
         local_port: i32,
         remote_port: i32,
+        run_id: String,
+        cm: Arc<ControlManager>,
     ) -> anyhow::Result<()> {
         let proxy_name = name.clone();
         let proxy_name_for_log = proxy_name.clone();
 
-        // Check if proxy already exists
         if self.proxies.contains_key(&proxy_name) {
             anyhow::bail!("proxy {proxy_name} already exists");
         }
@@ -99,17 +101,23 @@ impl ProxyRegistry {
             shutdown_tx: shutdown_tx.clone(),
         };
 
-        // Store the runtime
         self.proxies.insert(proxy_name.clone(), runtime);
 
-        // Spawn the TCP proxy task
-        let local_addr = format!("{local_ip}:{local_port}");
         let listen_addr = format!("0.0.0.0:{remote_port}");
         let proxy_name_for_spawn = proxy_name_for_log.clone();
         let proxy_name_for_error = proxy_name_for_log.clone();
 
         tokio::spawn(async move {
-            if let Err(e) = runner::run_tcp_proxy(proxy_name_for_spawn, listen_addr, local_addr, shutdown_tx, stats).await {
+            if let Err(e) = runner::run_tcp_proxy_via_work_conn(
+                proxy_name_for_spawn,
+                listen_addr,
+                run_id,
+                cm,
+                shutdown_tx,
+                stats,
+            )
+            .await
+            {
                 tracing::error!(proxy = %proxy_name_for_error, error = %e, "tcp proxy error");
             }
         });

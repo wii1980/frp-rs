@@ -1,14 +1,132 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, AsyncReadExt};
 use tokio::sync::broadcast;
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
 
+use frp_common::msg;
+
+use crate::control_manager::ControlManager;
 use crate::proxy::{join, ProxyStats};
 use crate::vhost;
 
+/// Run a TCP proxy whose backend is reached through a work connection opened
+/// by the remote frp client in response to a `ReqWorkConn`.
+///
+/// External users connect to `listen_addr`. For each accepted user
+/// connection we:
+///
+/// 1. Ask the control to open a new work conn (sends `ReqWorkConn` to client).
+/// 2. Wait for the client to dial back and for the main accept loop to hand
+///    the resulting TCP stream to the control's `work_conn` queue.
+/// 3. Send a plaintext `StartWorkConn { proxy_name }` so the client knows
+///    which proxy to serve.
+/// 4. Bi-directionally copy bytes between the user and the work conn.
+pub(super) async fn run_tcp_proxy_via_work_conn(
+    name: String,
+    listen_addr: String,
+    run_id: String,
+    cm: Arc<ControlManager>,
+    shutdown_tx: broadcast::Sender<()>,
+    stats: Arc<ProxyStats>,
+) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(&listen_addr).await?;
+    let mut shutdown_rx = shutdown_tx.subscribe();
+
+    tracing::info!(proxy = %name, listen = %listen_addr, "tcp proxy listening (work-conn mode)");
+
+    loop {
+        tokio::select! {
+            result = listener.accept() => {
+                match result {
+                    Ok((user_conn, peer_addr)) => {
+                        tracing::info!(proxy = %name, peer = %peer_addr, "accepted");
+                        stats.active_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        stats.total_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+                        let proxy_name = name.clone();
+                        let run_id = run_id.clone();
+                        let cm = cm.clone();
+                        let stats = stats.clone();
+
+                        tokio::spawn(async move {
+                            if let Err(e) = bridge_user_to_work_conn(
+                                proxy_name.clone(), run_id, cm, user_conn, peer_addr,
+                            ).await {
+                                tracing::error!(proxy = %proxy_name, error = %e, "work-conn bridge error");
+                            }
+                            stats.active_connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        });
+                    }
+                    Err(e) => {
+                        tracing::error!(proxy = %name, error = %e, "accept failed");
+                    }
+                }
+            }
+            _ = shutdown_rx.recv() => {
+                tracing::info!(proxy = %name, "shutdown signal received");
+                break;
+            }
+        }
+    }
+
+    tracing::info!(proxy = %name, "tcp proxy stopped");
+    Ok(())
+}
+
+async fn bridge_user_to_work_conn(
+    proxy_name: String,
+    run_id: String,
+    cm: Arc<ControlManager>,
+    user_conn: tokio::net::TcpStream,
+    peer_addr: std::net::SocketAddr,
+) -> anyhow::Result<()> {
+    let control = cm
+        .get(&run_id)
+        .ok_or_else(|| anyhow::anyhow!("control not found for run_id {run_id}"))?;
+
+    let (work_conn_rx, request_result) = {
+        let ctrl = control.read().await;
+        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
+    };
+    request_result.map_err(|e| anyhow::anyhow!("failed to request work conn: {e}"))?;
+
+    let mut work_conn = {
+        let mut rx = work_conn_rx.lock().await;
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(conn)) => conn,
+            Ok(None) => anyhow::bail!("work conn channel closed"),
+            Err(_) => anyhow::bail!("timed out waiting for work conn"),
+        }
+    };
+
+    let (src_ip, src_port) = (peer_addr.ip().to_string(), peer_addr.port());
+    let dst_addr = user_conn
+        .local_addr()
+        .map(|a| (a.ip().to_string(), a.port()))
+        .unwrap_or_else(|_| (String::new(), 0));
+
+    let start = msg::StartWorkConn {
+        proxy_name: Some(proxy_name.clone()),
+        src_addr: Some(src_ip),
+        dst_addr: Some(dst_addr.0),
+        src_port: Some(src_port),
+        dst_port: Some(dst_addr.1),
+        error: None,
+    };
+    msg::write_msg(&mut work_conn, msg::TYPE_START_WORK_CONN, &start).await?;
+
+    tracing::debug!(proxy = %proxy_name, "bridging user<->work conn");
+    if let Err(e) = join(user_conn, work_conn).await {
+        tracing::debug!(proxy = %proxy_name, error = %e, "join ended");
+    }
+    Ok(())
+}
+
 /// Run a TCP proxy server.
+#[allow(dead_code)]
 pub(super) async fn run_tcp_proxy(
     name: String,
     listen_addr: String,

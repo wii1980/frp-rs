@@ -110,12 +110,12 @@ impl Service {
 
                             tokio::spawn(async move {
                                 let verifier: Arc<dyn auth::Verifier + Send + Sync> = match auth_method {
-                                    AuthMethod::Token => Arc::new(auth::TokenAuth::new(additional_scopes, token)),
+                                    AuthMethod::Token => Arc::new(auth::TokenAuth::new(additional_scopes, token.clone())),
                                     AuthMethod::Oidc => Arc::new(auth::AlwaysPass),
                                 };
 
                                 tokio::select! {
-                                    result = handler::handle_control_connection(stream, cm, pm, pr, verifier, disable_custom_tls_first_byte, nat_hole, vhost_http_port, vhost_https_port) => {
+                                    result = handler::handle_control_connection(stream, cm, pm, pr, verifier, disable_custom_tls_first_byte, nat_hole, vhost_http_port, vhost_https_port, token) => {
                                         if let Err(e) = result {
                                             tracing::warn!(error = %e, "control connection closed");
                                         }
