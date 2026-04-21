@@ -6,7 +6,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
 use tokio::sync::RwLock;
 use frp_common::config::client::ClientConfig;
-use frp_common::transport::{Connector, ConnectorFactory};
+use frp_common::transport::ConnectorFactory;
 use crate::control::Control;
 use crate::event::{Event, EventHandler, EventSender, LogEventHandler};
 use crate::proxy_manager::ProxyManager;
