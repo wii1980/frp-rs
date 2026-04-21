@@ -1,7 +1,7 @@
-use std::sync::Arc;
-use tokio::net::TcpStream;
-use tokio::sync::{Mutex, mpsc};
 use frp_common::msg;
+use frp_common::transport::connector::AsyncStream;
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex};
 
 /// Outbound message queued by proxy runners to be written on the control
 /// connection by its writer task.
@@ -17,18 +17,11 @@ pub struct Control {
     pub login_msg: msg::Login,
     pub proxy_ports: std::collections::HashMap<String, u16>,
 
-    /// Sender side for enqueuing outbound control messages (e.g.
-    /// `ReqWorkConn`) that will be written by the control writer task.
     msg_tx: mpsc::UnboundedSender<OutMsg>,
 
-    /// Sender side the main accept loop uses to deliver newly-arrived work
-    /// connections to this control.
-    work_conn_tx: mpsc::UnboundedSender<TcpStream>,
+    work_conn_tx: mpsc::UnboundedSender<Box<dyn AsyncStream>>,
 
-    /// Receiver side consumed by waiting proxy runners when they need a work
-    /// connection. Wrapped in a [`Mutex`] because multiple runners may be
-    /// racing for work conns and an `mpsc::UnboundedReceiver` is single-owner.
-    work_conn_rx: Arc<Mutex<mpsc::UnboundedReceiver<TcpStream>>>,
+    work_conn_rx: Arc<Mutex<mpsc::UnboundedReceiver<Box<dyn AsyncStream>>>>,
 }
 
 impl Control {
@@ -36,8 +29,8 @@ impl Control {
     pub fn new(
         login: msg::Login,
         msg_tx: mpsc::UnboundedSender<OutMsg>,
-        work_conn_tx: mpsc::UnboundedSender<TcpStream>,
-        work_conn_rx: mpsc::UnboundedReceiver<TcpStream>,
+        work_conn_tx: mpsc::UnboundedSender<Box<dyn AsyncStream>>,
+        work_conn_rx: mpsc::UnboundedReceiver<Box<dyn AsyncStream>>,
     ) -> Self {
         Self {
             run_id: login.run_id.clone().unwrap_or_default(),
@@ -73,19 +66,17 @@ impl Control {
     ///
     /// # Errors
     /// Returns error if the receiver side has been dropped.
-    pub fn deliver_work_conn(&self, stream: TcpStream) -> Result<(), String> {
+    pub fn deliver_work_conn(&self, stream: impl AsyncStream + 'static) -> Result<(), String> {
         self.work_conn_tx
-            .send(stream)
+            .send(Box::new(stream))
             .map_err(|e| e.to_string())
     }
 
     #[must_use]
-    pub fn work_conn_receiver(&self) -> Arc<Mutex<mpsc::UnboundedReceiver<TcpStream>>> {
+    pub fn work_conn_receiver(&self) -> Arc<Mutex<mpsc::UnboundedReceiver<Box<dyn AsyncStream>>>> {
         self.work_conn_rx.clone()
     }
 
-    /// Test-only constructor that wires up throwaway channels so unit tests
-    /// do not have to rebuild the full plumbing each time.
     #[cfg(test)]
     #[must_use]
     pub fn new_for_tests(login: msg::Login) -> Self {

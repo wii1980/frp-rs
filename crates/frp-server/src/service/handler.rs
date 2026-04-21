@@ -13,8 +13,165 @@ use crate::port_manager::PortManager;
 use crate::proxy::join;
 use crate::proxy_registry::ProxyRegistry;
 
+async fn route_tls_stream<S>(
+    stream: S,
+    cm: Arc<ControlManager>,
+    pm: Arc<PortManager>,
+    pr: Arc<ProxyRegistry>,
+    verifier: Arc<dyn auth::Verifier + Send + Sync>,
+    nat_hole: Arc<NatHoleCoordinator>,
+    vhost_http_port: u16,
+    vhost_https_port: u16,
+    token: String,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut stream = tokio::io::BufReader::new(stream);
+    let first_byte = {
+        use tokio::io::AsyncBufReadExt;
+        let header = stream.fill_buf().await?;
+        if header.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "empty stream").into());
+        }
+        header[0]
+    };
+
+    match first_byte {
+        msg::TYPE_NEW_WORK_CONN => {
+            tracing::debug!("TLS stream: work connection");
+            let (msg_type, payload) = msg::read_raw(&mut stream).await?;
+            if msg_type != msg::TYPE_NEW_WORK_CONN {
+                anyhow::bail!("expected NewWorkConn, got type {msg_type:#x}");
+            }
+            let new_work_conn: msg::NewWorkConn = serde_json::from_slice(&payload)?;
+            let client_run_id = new_work_conn.run_id.clone().unwrap_or_default();
+
+            tracing::info!(run_id = %client_run_id, "new work connection (TLS)");
+
+            let Some(control) = cm.get(&client_run_id) else {
+                tracing::warn!(run_id = %client_run_id, "no control found for work conn");
+                return Ok(());
+            };
+
+            let ctrl = control.read().await;
+            if let Err(e) = ctrl.deliver_work_conn(stream) {
+                tracing::warn!(run_id = %client_run_id, error = %e, "failed to deliver TLS work conn");
+            }
+            Ok(())
+        }
+        msg::TYPE_NEW_VISITOR_CONN => {
+            handle_stcp_visitor_connection_tls(stream, cm, pr).await
+        }
+        _ => {
+            handle_generic_control_connection(
+                stream, cm, pm, pr, verifier, nat_hole,
+                vhost_http_port, vhost_https_port, token,
+            ).await
+        }
+    }
+}
+
+async fn handle_stcp_visitor_connection_tls<S>(
+    mut visitor_stream: S,
+    cm: Arc<ControlManager>,
+    pr: Arc<ProxyRegistry>,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (msg_type, payload) = msg::read_raw(&mut visitor_stream).await?;
+    if msg_type != msg::TYPE_NEW_VISITOR_CONN {
+        let resp = msg::NewVisitorConnResp {
+            proxy_name: None,
+            error: Some(format!("expected NewVisitorConn, got type {msg_type:#x}")),
+        };
+        let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+        anyhow::bail!("expected NewVisitorConn, got type {msg_type:#x}");
+    }
+
+    let visitor_conn: msg::NewVisitorConn = serde_json::from_slice(&payload)?;
+    let proxy_name = visitor_conn.proxy_name.clone().unwrap_or_default();
+
+    let Some(run_id) = pr.get_proxy_run_id(&proxy_name) else {
+        let resp = msg::NewVisitorConnResp {
+            proxy_name: Some(proxy_name.clone()),
+            error: Some(format!("proxy {proxy_name} not found")),
+        };
+        let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+        return Ok(());
+    };
+
+    let Some(control) = cm.get(&run_id) else {
+        let resp = msg::NewVisitorConnResp {
+            proxy_name: Some(proxy_name.clone()),
+            error: Some("control not found".to_string()),
+        };
+        let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+        return Ok(());
+    };
+
+    let (work_conn_rx, request_result) = {
+        let ctrl = control.read().await;
+        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
+    };
+    if let Err(e) = request_result {
+        let resp = msg::NewVisitorConnResp {
+            proxy_name: Some(proxy_name.clone()),
+            error: Some(format!("failed to request work conn: {e}")),
+        };
+        let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+        return Ok(());
+    }
+
+    let mut work_conn = {
+        let mut rx = work_conn_rx.lock().await;
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(conn)) => conn,
+            Ok(None) => {
+                let resp = msg::NewVisitorConnResp {
+                    proxy_name: Some(proxy_name.clone()),
+                    error: Some("work conn channel closed".to_string()),
+                };
+                let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+                return Ok(());
+            }
+            Err(_) => {
+                let resp = msg::NewVisitorConnResp {
+                    proxy_name: Some(proxy_name.clone()),
+                    error: Some("timed out waiting for work conn".to_string()),
+                };
+                let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+                return Ok(());
+            }
+        }
+    };
+
+    let resp = msg::NewVisitorConnResp {
+        proxy_name: Some(proxy_name.clone()),
+        error: None,
+    };
+    msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await?;
+
+    let start = msg::StartWorkConn {
+        proxy_name: Some(proxy_name.clone()),
+        src_addr: None,
+        dst_addr: None,
+        src_port: None,
+        dst_port: None,
+        error: None,
+    };
+    msg::write_msg(&mut work_conn, msg::TYPE_START_WORK_CONN, &start).await?;
+
+    tracing::debug!(proxy = %proxy_name, "bridging TLS STCP visitor<->work conn");
+    if let Err(e) = join(visitor_stream, work_conn).await {
+        tracing::debug!(proxy = %proxy_name, error = %e, "TLS STCP visitor join ended");
+    }
+    Ok(())
+}
+
 pub(super) async fn handle_control_connection(
-    mut stream: tokio::net::TcpStream,
+    stream: tokio::net::TcpStream,
     cm: Arc<ControlManager>,
     pm: Arc<PortManager>,
     pr: Arc<ProxyRegistry>,
@@ -26,32 +183,42 @@ pub(super) async fn handle_control_connection(
     token: String,
     tls_acceptor: Option<Arc<tokio_rustls::TlsAcceptor>>,
 ) -> anyhow::Result<()> {
+    let peer_addr = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+    let mut stream = stream;
     if !disable_custom_tls_first_byte {
         match tls_transport::peek_tls_first_byte(&mut stream).await {
             Ok(true) => {
-                tracing::debug!("detected TLS first byte (0x17), consuming it");
-                if let Err(e) = tls_transport::consume_tls_first_byte(&mut stream).await {
-                    tracing::warn!(error = %e, "failed to consume TLS first byte");
+                tracing::info!(peer = %peer_addr, "detected TLS first byte, checking type");
+                match tls_transport::consume_tls_first_byte(&mut stream).await {
+                    Ok(true) => {
+                        tracing::debug!("0x17 consumed, proceeding with TLS accept");
+                    }
+                    Ok(false) => {
+                        tracing::debug!("standard TLS (0x16) detected, stream intact");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to consume TLS first byte");
+                    }
                 }
 
                 if let Some(ref acceptor) = tls_acceptor {
                     match acceptor.accept(stream).await {
                         Ok(tls_stream) => {
-                            tracing::debug!("TLS handshake completed");
-                            return handle_generic_control_connection(
+                            tracing::info!(peer = %peer_addr, "TLS handshake completed");
+                            return route_tls_stream(
                                 tls_stream, cm, pm, pr, verifier, nat_hole,
                                 vhost_http_port, vhost_https_port, token,
                             ).await;
                         }
                         Err(e) => {
-                            tracing::warn!(error = %e, "TLS handshake failed");
+                            tracing::warn!(error = %e, peer = %peer_addr, "TLS handshake failed");
                             return Ok(());
                         }
                     }
                 }
             }
             Ok(false) => {
-                tracing::debug!("first byte is not TLS marker, treating as plain TCP");
+                tracing::debug!(peer = %peer_addr, "first byte is not TLS marker, treating as plain TCP");
             }
             Err(e) => {
                 tracing::debug!(error = %e, "failed to peek first byte, treating as plain TCP");
@@ -283,7 +450,7 @@ where
 
     let (msg_tx, msg_rx) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
     let (work_conn_tx, work_conn_rx) =
-        tokio::sync::mpsc::unbounded_channel::<tokio::net::TcpStream>();
+        tokio::sync::mpsc::unbounded_channel::<Box<dyn frp_common::transport::connector::AsyncStream>>();
 
     let mut control = crate::control::Control::new(
         login.clone(),
