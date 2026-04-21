@@ -34,6 +34,9 @@ pub struct ProxyRuntime {
     pub use_encryption: bool,
     pub use_compression: bool,
     pub auth_token: String,
+    /// The run_id of the control connection that owns this proxy.
+    /// Populated for TCP proxies registered via work-conn mode.
+    pub run_id: Option<String>,
     shutdown_tx: broadcast::Sender<()>,
 }
 
@@ -76,6 +79,9 @@ impl ProxyRegistry {
         remote_port: i32,
         run_id: String,
         cm: Arc<ControlManager>,
+        use_encryption: bool,
+        use_compression: bool,
+        auth_token: String,
     ) -> anyhow::Result<()> {
         let proxy_name = name.clone();
         let proxy_name_for_log = proxy_name.clone();
@@ -87,6 +93,8 @@ impl ProxyRegistry {
         let (shutdown_tx, _) = broadcast::channel(1);
         let stats = Arc::new(ProxyStats::default());
 
+        let run_id_for_runtime = run_id.clone();
+
         let runtime = ProxyRuntime {
             name: proxy_name.clone(),
             proxy_type: "tcp".to_string(),
@@ -95,9 +103,10 @@ impl ProxyRegistry {
             local_port,
             status: ProxyStatus::Running,
             stats: stats.clone(),
-            use_encryption: false,
-            use_compression: false,
-            auth_token: String::new(),
+            use_encryption,
+            use_compression,
+            auth_token: auth_token.clone(),
+            run_id: Some(run_id_for_runtime),
             shutdown_tx: shutdown_tx.clone(),
         };
 
@@ -115,6 +124,9 @@ impl ProxyRegistry {
                 cm,
                 shutdown_tx,
                 stats,
+                use_encryption,
+                use_compression,
+                auth_token,
             )
             .await
             {
@@ -123,6 +135,55 @@ impl ProxyRegistry {
         });
 
         tracing::info!(proxy = %proxy_name_for_log, "tcp proxy registered and started");
+        Ok(())
+    }
+
+    /// Register an STCP proxy (secret TCP) without spawning a listener.
+    ///
+    /// STCP proxies are reached via visitor connections rather than a public
+    /// listening port, so no listener task is spawned. The proxy is simply
+    /// recorded in the registry so that visitor handlers can look it up by
+    /// name and request work connections from the owning control.
+    ///
+    /// # Errors
+    /// Returns error if a proxy with the same name already exists.
+    #[allow(clippy::missing_errors_doc)]
+    pub async fn register_stcp_proxy(
+        &self,
+        name: String,
+        local_ip: String,
+        local_port: i32,
+        run_id: String,
+        use_encryption: bool,
+        use_compression: bool,
+        auth_token: String,
+    ) -> anyhow::Result<()> {
+        let proxy_name = name.clone();
+
+        if self.proxies.contains_key(&proxy_name) {
+            anyhow::bail!("proxy {proxy_name} already exists");
+        }
+
+        let (shutdown_tx, _) = broadcast::channel(1);
+
+        let runtime = ProxyRuntime {
+            name: proxy_name.clone(),
+            proxy_type: "stcp".to_string(),
+            remote_port: 0,
+            local_ip,
+            local_port,
+            status: ProxyStatus::Running,
+            stats: Arc::new(ProxyStats::default()),
+            use_encryption,
+            use_compression,
+            auth_token,
+            run_id: Some(run_id),
+            shutdown_tx,
+        };
+
+        self.proxies.insert(proxy_name.clone(), runtime);
+
+        tracing::info!(proxy = %proxy_name, "stcp proxy registered");
         Ok(())
     }
 
@@ -160,6 +221,7 @@ impl ProxyRegistry {
             use_encryption: false,
             use_compression: false,
             auth_token: String::new(),
+            run_id: None,
             shutdown_tx: shutdown_tx.clone(),
         };
 
@@ -226,6 +288,7 @@ impl ProxyRegistry {
             use_encryption: false,
             use_compression: false,
             auth_token: String::new(),
+            run_id: None,
             shutdown_tx: shutdown_tx.clone(),
         };
 
@@ -284,6 +347,7 @@ impl ProxyRegistry {
             use_encryption: false,
             use_compression: false,
             auth_token: String::new(),
+            run_id: None,
             shutdown_tx: shutdown_tx.clone(),
         };
 
@@ -349,6 +413,7 @@ impl ProxyRegistry {
             use_encryption: false,
             use_compression: false,
             auth_token: String::new(),
+            run_id: None,
             shutdown_tx,
         };
 
@@ -383,6 +448,14 @@ impl ProxyRegistry {
     #[must_use]
     pub fn get(&self, name: &str) -> Option<ProxyRuntime> {
         self.proxies.get(name).map(|r| r.value().clone())
+    }
+
+    /// Get the run_id of the control that owns the given proxy.
+    #[must_use]
+    pub fn get_proxy_run_id(&self, proxy_name: &str) -> Option<String> {
+        self.proxies
+            .get(proxy_name)
+            .and_then(|r| r.value().run_id.clone())
     }
 
     /// Get all running proxy names.
@@ -457,6 +530,7 @@ mod tests {
             use_encryption: false,
             use_compression: false,
             auth_token: String::new(),
+            run_id: None,
             shutdown_tx,
         };
 
@@ -538,6 +612,7 @@ mod tests {
             use_encryption: false,
             use_compression: false,
             auth_token: String::new(),
+            run_id: None,
             shutdown_tx,
         };
 

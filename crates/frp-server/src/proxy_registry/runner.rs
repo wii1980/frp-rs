@@ -9,7 +9,7 @@ use tokio_tungstenite::accept_async;
 use frp_common::msg;
 
 use crate::control_manager::ControlManager;
-use crate::proxy::{join, ProxyStats};
+use crate::proxy::{join, join_with_options, ProxyStats};
 use crate::vhost;
 
 /// Run a TCP proxy whose backend is reached through a work connection opened
@@ -31,6 +31,9 @@ pub(super) async fn run_tcp_proxy_via_work_conn(
     cm: Arc<ControlManager>,
     shutdown_tx: broadcast::Sender<()>,
     stats: Arc<ProxyStats>,
+    use_encryption: bool,
+    use_compression: bool,
+    auth_token: String,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(&listen_addr).await?;
     let mut shutdown_rx = shutdown_tx.subscribe();
@@ -50,10 +53,12 @@ pub(super) async fn run_tcp_proxy_via_work_conn(
                         let run_id = run_id.clone();
                         let cm = cm.clone();
                         let stats = stats.clone();
+                        let auth_token = auth_token.clone();
 
                         tokio::spawn(async move {
                             if let Err(e) = bridge_user_to_work_conn(
                                 proxy_name.clone(), run_id, cm, user_conn, peer_addr,
+                                use_encryption, use_compression, &auth_token,
                             ).await {
                                 tracing::error!(proxy = %proxy_name, error = %e, "work-conn bridge error");
                             }
@@ -82,6 +87,9 @@ async fn bridge_user_to_work_conn(
     cm: Arc<ControlManager>,
     user_conn: tokio::net::TcpStream,
     peer_addr: std::net::SocketAddr,
+    use_encryption: bool,
+    use_compression: bool,
+    auth_token: &str,
 ) -> anyhow::Result<()> {
     let control = cm
         .get(&run_id)
@@ -117,9 +125,17 @@ async fn bridge_user_to_work_conn(
     };
     msg::write_msg(&mut work_conn, msg::TYPE_START_WORK_CONN, &start).await?;
 
-    tracing::debug!(proxy = %proxy_name, "bridging user<->work conn");
-    if let Err(e) = join(user_conn, work_conn).await {
-        tracing::debug!(proxy = %proxy_name, error = %e, "join ended");
+    tracing::debug!(proxy = %proxy_name, use_encryption, use_compression, "bridging user<->work conn");
+
+    if use_encryption || use_compression {
+        let encryption_token = if use_encryption { Some(auth_token) } else { None };
+        if let Err(e) = join_with_options(user_conn, work_conn, use_encryption, use_compression, encryption_token).await {
+            tracing::debug!(proxy = %proxy_name, error = %e, "join_with_options ended");
+        }
+    } else {
+        if let Err(e) = join(user_conn, work_conn).await {
+            tracing::debug!(proxy = %proxy_name, error = %e, "join ended");
+        }
     }
     Ok(())
 }
@@ -202,7 +218,35 @@ pub(super) async fn run_udp_proxy(
     let mut shutdown_rx = shutdown_tx.subscribe();
 
     let local_socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
-    local_socket.connect(&local_addr).await?;
+
+    let max_retries = 5u32;
+    let mut last_err = None;
+    for attempt in 1..=max_retries {
+        match local_socket.connect(&local_addr).await {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    proxy = %name,
+                    attempt,
+                    max_retries,
+                    error = %e,
+                    "local socket connect failed, retrying"
+                );
+                last_err = Some(e);
+                if attempt < max_retries {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        return Err(anyhow::anyhow!(
+            "failed to connect local socket to {local_addr} after {max_retries} attempts: {e}"
+        ));
+    }
 
     tracing::info!(
         proxy = %name,

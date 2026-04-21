@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 use frp_common::config::common::AuthMethod;
 use frp_common::auth;
 use frp_common::msg;
@@ -9,6 +10,7 @@ use crate::control::OutMsg;
 use crate::control_manager::ControlManager;
 use crate::nat_hole::NatHoleCoordinator;
 use crate::port_manager::PortManager;
+use crate::proxy::join;
 use crate::proxy_registry::ProxyRegistry;
 
 pub(super) async fn handle_control_connection(
@@ -22,6 +24,7 @@ pub(super) async fn handle_control_connection(
     vhost_http_port: u16,
     vhost_https_port: u16,
     token: String,
+    tls_acceptor: Option<Arc<tokio_rustls::TlsAcceptor>>,
 ) -> anyhow::Result<()> {
     if !disable_custom_tls_first_byte {
         match tls_transport::peek_tls_first_byte(&mut stream).await {
@@ -29,6 +32,22 @@ pub(super) async fn handle_control_connection(
                 tracing::debug!("detected TLS first byte (0x17), consuming it");
                 if let Err(e) = tls_transport::consume_tls_first_byte(&mut stream).await {
                     tracing::warn!(error = %e, "failed to consume TLS first byte");
+                }
+
+                if let Some(ref acceptor) = tls_acceptor {
+                    match acceptor.accept(stream).await {
+                        Ok(tls_stream) => {
+                            tracing::debug!("TLS handshake completed");
+                            return handle_generic_control_connection(
+                                tls_stream, cm, pm, pr, verifier, nat_hole,
+                                vhost_http_port, vhost_https_port, token,
+                            ).await;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "TLS handshake failed");
+                            return Ok(());
+                        }
+                    }
                 }
             }
             Ok(false) => {
@@ -55,6 +74,9 @@ pub(super) async fn handle_control_connection(
     match first_byte {
         msg::TYPE_NEW_WORK_CONN => {
             handle_incoming_work_conn(stream, cm).await
+        }
+        msg::TYPE_NEW_VISITOR_CONN => {
+            handle_stcp_visitor_connection(stream, cm, pr).await
         }
         _ => {
             handle_generic_control_connection(
@@ -110,6 +132,106 @@ async fn handle_incoming_work_conn(
     let ctrl = control.read().await;
     if let Err(e) = ctrl.deliver_work_conn(stream) {
         tracing::warn!(run_id = %client_run_id, error = %e, "failed to deliver work conn");
+    }
+    Ok(())
+}
+
+/// Handle an STCP visitor connecting on a dedicated TCP connection.
+///
+/// The visitor sends [`msg::NewVisitorConn`] on a fresh connection. We look
+/// up the proxy by name to find the owning control, request a work connection,
+/// then bridge the visitor stream with the work connection.
+async fn handle_stcp_visitor_connection(
+    mut visitor_stream: tokio::net::TcpStream,
+    cm: Arc<ControlManager>,
+    pr: Arc<ProxyRegistry>,
+) -> anyhow::Result<()> {
+    let (msg_type, payload) = msg::read_raw(&mut visitor_stream).await?;
+    if msg_type != msg::TYPE_NEW_VISITOR_CONN {
+        let resp = msg::NewVisitorConnResp {
+            proxy_name: None,
+            error: Some(format!("expected NewVisitorConn, got type {msg_type:#x}")),
+        };
+        let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+        anyhow::bail!("expected NewVisitorConn, got type {msg_type:#x}");
+    }
+
+    let visitor_conn: msg::NewVisitorConn = serde_json::from_slice(&payload)?;
+    let proxy_name = visitor_conn.proxy_name.clone().unwrap_or_default();
+
+    let Some(run_id) = pr.get_proxy_run_id(&proxy_name) else {
+        let resp = msg::NewVisitorConnResp {
+            proxy_name: Some(proxy_name.clone()),
+            error: Some(format!("proxy {proxy_name} not found")),
+        };
+        let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+        return Ok(());
+    };
+
+    let Some(control) = cm.get(&run_id) else {
+        let resp = msg::NewVisitorConnResp {
+            proxy_name: Some(proxy_name.clone()),
+            error: Some("control not found".to_string()),
+        };
+        let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+        return Ok(());
+    };
+
+    let (work_conn_rx, request_result) = {
+        let ctrl = control.read().await;
+        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
+    };
+    if let Err(e) = request_result {
+        let resp = msg::NewVisitorConnResp {
+            proxy_name: Some(proxy_name.clone()),
+            error: Some(format!("failed to request work conn: {e}")),
+        };
+        let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+        return Ok(());
+    }
+
+    let mut work_conn = {
+        let mut rx = work_conn_rx.lock().await;
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(conn)) => conn,
+            Ok(None) => {
+                let resp = msg::NewVisitorConnResp {
+                    proxy_name: Some(proxy_name.clone()),
+                    error: Some("work conn channel closed".to_string()),
+                };
+                let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+                return Ok(());
+            }
+            Err(_) => {
+                let resp = msg::NewVisitorConnResp {
+                    proxy_name: Some(proxy_name.clone()),
+                    error: Some("timed out waiting for work conn".to_string()),
+                };
+                let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+                return Ok(());
+            }
+        }
+    };
+
+    let resp = msg::NewVisitorConnResp {
+        proxy_name: Some(proxy_name.clone()),
+        error: None,
+    };
+    msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await?;
+
+    let start = msg::StartWorkConn {
+        proxy_name: Some(proxy_name.clone()),
+        src_addr: None,
+        dst_addr: None,
+        src_port: None,
+        dst_port: None,
+        error: None,
+    };
+    msg::write_msg(&mut work_conn, msg::TYPE_START_WORK_CONN, &start).await?;
+
+    tracing::debug!(proxy = %proxy_name, "bridging STCP visitor<->work conn");
+    if let Err(e) = join(visitor_stream, work_conn).await {
+        tracing::debug!(proxy = %proxy_name, error = %e, "STCP visitor join ended");
     }
     Ok(())
 }
@@ -189,7 +311,7 @@ where
 
     let result = message_loop(
         &mut reader, &mut writer, msg_rx, &run_id, &cm, &pm, &pr, &verifier, &nat_hole,
-        vhost_http_port, vhost_https_port,
+        vhost_http_port, vhost_https_port, &token,
     )
     .await;
 
@@ -258,6 +380,7 @@ async fn message_loop(
     nat_hole: &Arc<NatHoleCoordinator>,
     vhost_http_port: u16,
     vhost_https_port: u16,
+    token: &str,
 ) -> anyhow::Result<()> {
     loop {
         tokio::select! {
@@ -294,7 +417,7 @@ async fn message_loop(
                         handle_ping(&payload, writer, verifier).await?;
                     }
                     msg::TYPE_NEW_PROXY => {
-                        handle_new_proxy(&payload, writer, run_id, cm, pm, pr, vhost_http_port, vhost_https_port).await?;
+                        handle_new_proxy(&payload, writer, run_id, cm, pm, pr, vhost_http_port, vhost_https_port, token).await?;
                     }
                     msg::TYPE_CLOSE_PROXY => {
                         handle_close_proxy(&payload, writer, run_id, cm, pm, pr).await?;
@@ -354,10 +477,13 @@ async fn handle_new_proxy(
     pr: &Arc<ProxyRegistry>,
     vhost_http_port: u16,
     _vhost_https_port: u16,
+    token: &str,
 ) -> anyhow::Result<()> {
     let new_proxy: msg::NewProxy = serde_json::from_slice(payload)?;
     let proxy_name = new_proxy.proxy_name.clone().unwrap_or_default();
     let proxy_type = new_proxy.proxy_type.clone().unwrap_or_default();
+    let use_encryption = new_proxy.use_encryption.unwrap_or(false);
+    let use_compression = new_proxy.use_compression.unwrap_or(false);
 
     tracing::info!(
         run_id = %run_id,
@@ -420,6 +546,9 @@ async fn handle_new_proxy(
                     remote_port,
                     run_id.to_string(),
                     cm.clone(),
+                    use_encryption,
+                    use_compression,
+                    token.to_string(),
                 ).await
             }
             "udp" if remote_port > 0 => {
@@ -464,6 +593,17 @@ async fn handle_new_proxy(
                 } else {
                     Ok(())
                 }
+            }
+            "stcp" => {
+                pr.register_stcp_proxy(
+                    proxy_name.clone(),
+                    local_ip,
+                    local_port,
+                    run_id.to_string(),
+                    use_encryption,
+                    use_compression,
+                    token.to_string(),
+                ).await
             }
             "tcpmux" => {
                 let custom_domains = new_proxy.custom_domains.clone().unwrap_or_default();
@@ -671,7 +811,7 @@ mod tests {
         let payload = serde_json::to_vec(&new_proxy).unwrap();
 
         let mut writer = Vec::new();
-        handle_new_proxy(&payload, &mut writer, "test-run-id", &cm, &pm, &pr, 0, 0)
+        handle_new_proxy(&payload, &mut writer, "test-run-id", &cm, &pm, &pr, 0, 0, "")
             .await
             .unwrap();
 
@@ -716,7 +856,7 @@ mod tests {
         let payload = serde_json::to_vec(&new_proxy).unwrap();
 
         let mut writer = Vec::new();
-        handle_new_proxy(&payload, &mut writer, "test-run-id", &cm, &pm, &pr, 0, 0)
+        handle_new_proxy(&payload, &mut writer, "test-run-id", &cm, &pm, &pr, 0, 0, "")
             .await
             .unwrap();
 

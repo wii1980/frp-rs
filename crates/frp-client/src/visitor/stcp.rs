@@ -143,15 +143,16 @@ async fn handle_stcp_connection(
     let (mut server_reader, mut server_writer) = tokio::io::split(server_conn);
 
     let timestamp = chrono::Utc::now().timestamp();
+    let sign_key = frp_common::auth::get_auth_key(&secret_key, timestamp);
     let visitor_conn = NewVisitorConn {
         run_id: run_id.clone(),
         proxy_name: Some(server_name.clone()),
-        sign_key: Some(secret_key.clone()),
+        sign_key: Some(sign_key),
         timestamp: Some(timestamp),
         use_encryption: Some(false),
         use_compression: Some(false),
     };
-
+    tracing::info!(payload = %serde_json::to_string(&visitor_conn).unwrap_or_default(), "sending NewVisitorConn");
     msg::write_msg(&mut server_writer, msg::TYPE_NEW_VISITOR_CONN, &visitor_conn).await?;
 
     let (msg_type, payload) = msg::read_raw(&mut server_reader).await?;
