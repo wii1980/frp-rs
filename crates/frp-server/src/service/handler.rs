@@ -493,8 +493,11 @@ async fn handle_new_proxy(
     );
 
     // Get local address from proxy config
-    let local_ip = new_proxy.metas.as_ref().and_then(|m| m.get("local_ip").cloned()).unwrap_or_else(|| "127.0.0.1".to_string());
-    let local_port = new_proxy.metas.as_ref().and_then(|m| m.get("local_port").and_then(|v| v.parse().ok())).unwrap_or(0);
+    let local_ip = new_proxy.metas.as_ref().and_then(|m| m.get("local_ip").or_else(|| m.get("localIP")).cloned()).unwrap_or_else(|| "127.0.0.1".to_string());
+    let local_port = new_proxy.metas.as_ref()
+        .and_then(|m| m.get("local_port").or_else(|| m.get("localPort")))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let remote_port = new_proxy.remote_port.unwrap_or(0);
 
     // Validate and acquire port if specified
