@@ -66,7 +66,7 @@ pub struct AuthOIDCClientConfig {
 pub struct TLSClientConfig {
     #[serde(default = "default_true")]
     pub enable: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub disable_custom_tls_first_byte: bool,
     #[serde(flatten)]
     pub inner: TLSConfig,
@@ -80,7 +80,7 @@ impl Default for TLSClientConfig {
     fn default() -> Self {
         Self {
             enable: true,
-            disable_custom_tls_first_byte: true,
+            disable_custom_tls_first_byte: false,
             inner: TLSConfig::default(),
         }
     }
