@@ -14,7 +14,12 @@ pub fn project_root() -> PathBuf {
 }
 
 pub fn bin_path(name: &str) -> PathBuf {
-    project_root().join("target").join("debug").join(name)
+    // Honor CARGO_TARGET_DIR so the tests pick up the binaries that cargo
+    // just built instead of a stale copy under <repo>/target/debug.
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| project_root().join("target"));
+    target_dir.join("debug").join(name)
 }
 
 pub fn allocate_port() -> u16 {
