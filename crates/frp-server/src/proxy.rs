@@ -7,6 +7,11 @@ use frp_common::transport::{CryptoReader, CryptoWriter, SnappyReader, SnappyWrit
 
 /// Bidirectional data copy between two streams.
 ///
+/// Uses [`tokio::io::copy_bidirectional`] so that when one side sees EOF the
+/// opposite write half is shut down and the remaining direction can finish
+/// promptly. Avoids the `tokio::join!(copy, copy)` deadlock where both copies
+/// would otherwise wait forever if only one direction closes.
+///
 /// # Errors
 /// Returns error if either direction fails (excluding normal EOF).
 pub async fn join<A, B>(a: A, b: B) -> anyhow::Result<()>
@@ -14,23 +19,19 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut a_reader, mut a_writer) = tokio::io::split(a);
-    let (mut b_reader, mut b_writer) = tokio::io::split(b);
-
-    let a_to_b = tokio::io::copy(&mut a_reader, &mut b_writer);
-    let b_to_a = tokio::io::copy(&mut b_reader, &mut a_writer);
-
-    let (a_result, b_result) = tokio::join!(a_to_b, b_to_a);
-
-    match (a_result, b_result) {
-        (Ok(_), Ok(_)) => Ok(()),
-        (Err(e), _) | (_, Err(e)) => {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                Ok(())
-            } else {
-                Err(e.into())
-            }
-        }
+    let mut a = a;
+    let mut b = b;
+    match tokio::io::copy_bidirectional(&mut a, &mut b).await {
+        Ok(_) => Ok(()),
+        Err(e) if matches!(
+            e.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::NotConnected
+        ) => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -82,26 +83,26 @@ where
 
     let a_reader_boxed: Box<dyn AsyncRead + Unpin + Send> = Box::new(a_reader);
     let a_writer_boxed: Box<dyn AsyncWrite + Unpin + Send> = Box::new(a_writer);
-    let (mut a_reader, mut a_writer) = wrap(a_reader_boxed, a_writer_boxed);
+    let (a_reader, a_writer) = wrap(a_reader_boxed, a_writer_boxed);
 
     let b_reader_boxed: Box<dyn AsyncRead + Unpin + Send> = Box::new(b_reader);
     let b_writer_boxed: Box<dyn AsyncWrite + Unpin + Send> = Box::new(b_writer);
-    let (mut b_reader, mut b_writer) = wrap(b_reader_boxed, b_writer_boxed);
+    let (b_reader, b_writer) = wrap(b_reader_boxed, b_writer_boxed);
 
-    let a_to_b = tokio::io::copy(&mut a_reader, &mut b_writer);
-    let b_to_a = tokio::io::copy(&mut b_reader, &mut a_writer);
+    let mut a_joined = tokio::io::join(a_reader, a_writer);
+    let mut b_joined = tokio::io::join(b_reader, b_writer);
 
-    let (a_result, b_result) = tokio::join!(a_to_b, b_to_a);
-
-    match (a_result, b_result) {
-        (Ok(_), Ok(_)) => Ok(()),
-        (Err(e), _) | (_, Err(e)) => {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                Ok(())
-            } else {
-                Err(e.into())
-            }
-        }
+    match tokio::io::copy_bidirectional(&mut a_joined, &mut b_joined).await {
+        Ok(_) => Ok(()),
+        Err(e) if matches!(
+            e.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::NotConnected
+        ) => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 
