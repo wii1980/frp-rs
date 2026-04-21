@@ -151,7 +151,7 @@ const TLS_RECORD_HEADER: u8 = 0x16;
 /// Peek at the first byte to detect TLS signal (0x17 or standard TLS 0x16).
 ///
 /// Returns true if the first byte is the Go-frp custom TLS marker (0x17) or
-/// a standard TLS ClientHello record type (0x16).
+/// a standard TLS `ClientHello` record type (0x16).
 ///
 /// # Errors
 /// Returns error if peek fails.
