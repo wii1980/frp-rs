@@ -105,8 +105,7 @@ async fn bridge_user_to_work_conn(
     let (src_ip, src_port) = (peer_addr.ip().to_string(), peer_addr.port());
     let dst_addr = user_conn
         .local_addr()
-        .map(|a| (a.ip().to_string(), a.port()))
-        .unwrap_or_else(|_| (String::new(), 0));
+        .map_or_else(|_| (String::new(), 0), |a| (a.ip().to_string(), a.port()));
 
     let start = msg::StartWorkConn {
         proxy_name: Some(proxy_name.clone()),

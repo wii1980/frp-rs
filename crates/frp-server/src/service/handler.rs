@@ -79,7 +79,7 @@ async fn peek_first_byte(stream: &tokio::net::TcpStream) -> std::io::Result<u8> 
                 ));
             }
             Ok(_) => {}
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e),
         }
     }
@@ -102,12 +102,9 @@ async fn handle_incoming_work_conn(
 
     tracing::info!(run_id = %client_run_id, "new work connection");
 
-    let control = match cm.get(&client_run_id) {
-        Some(c) => c,
-        None => {
-            tracing::warn!(run_id = %client_run_id, "no control found for work conn");
-            return Ok(());
-        }
+    let Some(control) = cm.get(&client_run_id) else {
+        tracing::warn!(run_id = %client_run_id, "no control found for work conn");
+        return Ok(());
     };
 
     let ctrl = control.read().await;
