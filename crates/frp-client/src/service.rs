@@ -6,7 +6,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
 use tokio::sync::RwLock;
 use frp_common::config::client::ClientConfig;
-use frp_common::transport::ConnectorFactory;
+use frp_common::transport::{Connector, ConnectorFactory};
 use crate::control::Control;
 use crate::event::{Event, EventHandler, EventSender, LogEventHandler};
 use crate::proxy_manager::ProxyManager;
@@ -30,11 +30,22 @@ impl Service {
     pub fn new(cfg: ClientConfig) -> Self {
         let proxy_manager = Arc::new(RwLock::new(ProxyManager::new()));
         let visitor_manager = Arc::new(RwLock::new(VisitorManager::new()));
-        let connector = ConnectorFactory::create(&cfg.common.transport.protocol)
-            .unwrap_or_else(|e| {
-                tracing::warn!(protocol = %cfg.common.transport.protocol, error = %e, "unsupported protocol, falling back to tcp");
-                ConnectorFactory::create("tcp").expect("tcp connector should always be available")
-            });
+
+        let connector = if cfg.common.transport.tls.enable {
+            ConnectorFactory::create_tls(
+                cfg.common.server_addr.clone(),
+                None,
+                None,
+                None,
+            )
+        } else {
+            ConnectorFactory::create(&cfg.common.transport.protocol)
+                .unwrap_or_else(|e| {
+                    tracing::warn!(protocol = %cfg.common.transport.protocol, error = %e, "unsupported protocol, falling back to tcp");
+                    ConnectorFactory::create("tcp").expect("tcp connector should always be available")
+                })
+        };
+
         let mut control = Control::new(cfg.common.clone(), proxy_manager.clone(), connector);
 
         let (event_sender, event_receiver) = crate::event::channel();
