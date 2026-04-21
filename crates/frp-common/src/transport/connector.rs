@@ -113,11 +113,19 @@ impl TlsConnector {
 
     /// Connect to the target address with TLS.
     ///
+    /// Writes the Go-frp TLS first-byte marker (`0x17`) before the TLS
+    /// handshake so that the server can distinguish TLS connections from
+    /// plain TCP.
+    ///
     /// # Errors
     /// Returns error if connection or TLS handshake fails.
     pub async fn connect(&self, addr: &str) -> Result<Box<dyn AsyncStream>> {
-        let tcp_stream = TcpStream::connect(addr).await?;
-        
+        let mut tcp_stream = TcpStream::connect(addr).await?;
+
+        // Go frp requires a single `0x17` byte before the TLS handshake.
+        super::tls::write_tls_first_byte(&mut tcp_stream).await
+            .map_err(|e| anyhow::anyhow!(e))?;
+
         let config = super::tls::new_client_tls_config(
             self.cert_path.as_deref(),
             self.key_path.as_deref(),

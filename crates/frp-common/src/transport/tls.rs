@@ -31,36 +31,82 @@ pub fn new_server_tls_config(
         .map_err(|e| e.to_string())
 }
 
-/// Generate a client TLS config, optionally with client cert for mutual TLS.
-///
-/// # Errors
-/// Returns error string if cert/key/CA files cannot be read or parsed.
 pub fn new_client_tls_config(
     cert_path: Option<&str>,
     key_path: Option<&str>,
     ca_path: Option<&str>,
     _server_name: &str,
 ) -> Result<rustls::ClientConfig, String> {
-    let mut root_store = rustls::RootCertStore::empty();
-
     if let Some(ca) = ca_path {
+        let mut root_store = rustls::RootCertStore::empty();
         for cert in load_certs(Some(ca))? {
             root_store.add(cert).map_err(|e| e.to_string())?;
         }
+        let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
+        if let (Some(cp), Some(kp)) = (cert_path, key_path) {
+            let certs = load_certs(Some(cp))?;
+            let key = load_key(Some(kp))?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(builder.with_no_client_auth())
+        }
     } else {
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // No CA specified — mirror Go frp behavior: InsecureSkipVerify = true.
+        let config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerifier))
+            .with_no_client_auth();
+        Ok(config)
+    }
+}
+
+#[derive(Debug)]
+struct NoVerifier;
+
+impl rustls::client::danger::ServerCertVerifier for NoVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
-    let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
 
-    if let (Some(cp), Some(kp)) = (cert_path, key_path) {
-        let certs = load_certs(Some(cp))?;
-        let key = load_key(Some(kp))?;
-        builder
-            .with_client_auth_cert(certs, key)
-            .map_err(|e| e.to_string())
-    } else {
-        Ok(builder.with_no_client_auth())
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![
+            rustls::SignatureScheme::RSA_PKCS1_SHA256,
+            rustls::SignatureScheme::RSA_PKCS1_SHA384,
+            rustls::SignatureScheme::RSA_PKCS1_SHA512,
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+            rustls::SignatureScheme::RSA_PSS_SHA256,
+            rustls::SignatureScheme::RSA_PSS_SHA384,
+            rustls::SignatureScheme::RSA_PSS_SHA512,
+            rustls::SignatureScheme::ED25519,
+        ]
     }
 }
 
@@ -96,10 +142,12 @@ fn load_key(path: Option<&str>) -> Result<rustls::pki_types::PrivateKeyDer<'stat
 
 /// TLS first byte marker (0x17) used in Go frp to signal TLS before handshake.
 const TLS_FIRST_BYTE: u8 = 0x17;
+const TLS_RECORD_HEADER: u8 = 0x16;
 
-/// Peek at the first byte to detect TLS signal (0x17).
+/// Peek at the first byte to detect TLS signal (0x17 or standard TLS 0x16).
 ///
-/// Returns true if the first byte is the TLS marker byte.
+/// Returns true if the first byte is the Go-frp custom TLS marker (0x17) or
+/// a standard TLS ClientHello record type (0x16).
 ///
 /// # Errors
 /// Returns error if peek fails.
@@ -110,22 +158,33 @@ pub async fn peek_tls_first_byte(stream: &mut tokio::net::TcpStream) -> Result<b
     if n == 0 {
         return Err("connection closed".into());
     }
-    Ok(buf[0] == TLS_FIRST_BYTE)
+    Ok(buf[0] == TLS_FIRST_BYTE || buf[0] == TLS_RECORD_HEADER)
 }
 
-/// Consume (read and discard) the TLS first byte marker.
+/// Consume (read and discard) the Go-frp TLS first byte marker (`0x17`).
+///
+/// Returns `true` if the `0x17` marker was consumed.
+/// Returns `false` if the first byte is `0x16` (standard TLS) — the byte
+/// is NOT consumed so the caller can pass the stream directly to a TLS
+/// acceptor.
 ///
 /// # Errors
-/// Returns error if read fails or first byte is not 0x17.
-pub async fn consume_tls_first_byte(stream: &mut tokio::net::TcpStream) -> Result<(), String> {
+/// Returns error if read fails or first byte is not `0x17` or `0x16`.
+pub async fn consume_tls_first_byte(stream: &mut tokio::net::TcpStream) -> Result<bool, String> {
     use tokio::io::AsyncReadExt;
     let mut buf = [0u8; 1];
+    stream.peek(&mut buf).await
+        .map_err(|e| format!("peek failed: {e}"))?;
+    if buf[0] == TLS_RECORD_HEADER {
+        return Ok(false);
+    }
+    // Actually consume the 0x17 byte
     stream.read_exact(&mut buf).await
         .map_err(|e| format!("read first byte failed: {e}"))?;
     if buf[0] != TLS_FIRST_BYTE {
         return Err(format!("unexpected first byte: 0x{:02x}", buf[0]));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Write the TLS first byte marker (0x17).
