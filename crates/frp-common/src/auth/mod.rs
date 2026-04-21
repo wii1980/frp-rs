@@ -1,11 +1,12 @@
-use crate::config::client::AuthOIDCClientConfig;
-use crate::config::common::AuthScope;
-use crate::msg;
+mod oidc;
+mod token;
+
+pub use oidc::OidcAuth;
+pub use token::TokenAuth;
+
 use crate::config::server::ValueSource;
 use subtle::ConstantTimeEq;
 use std::path::PathBuf;
-use std::sync::Arc;
-use tokio::sync::RwLock;
 
 /// Token source for loading auth token from different sources.
 #[derive(Debug, Clone)]
@@ -78,7 +79,6 @@ impl From<ValueSource> for TokenSource {
         if value.r#type == "file" && !value.file.path.is_empty() {
             TokenSource::File(PathBuf::from(value.file.path))
         } else {
-            // Default to inline empty - will be filled from token field
             TokenSource::Inline(String::new())
         }
     }
@@ -99,7 +99,6 @@ pub async fn read_token_from_source(
             return Ok(token);
         }
     }
-    // Fallback to direct token
     if fallback_token.is_empty() {
         return Err("token is empty".into());
     }
@@ -120,7 +119,6 @@ pub fn read_token_from_source_sync(
             return Ok(token);
         }
     }
-    // Fallback to direct token
     if fallback_token.is_empty() {
         return Err("token is empty".into());
     }
@@ -177,271 +175,37 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 pub trait Setter {
     /// # Errors
     /// Returns error string if auth setup fails.
-    fn set_login(&self, msg: &mut msg::Login) -> Result<(), String>;
+    fn set_login(&self, msg: &mut crate::msg::Login) -> Result<(), String>;
     /// # Errors
     /// Returns error string if auth setup fails.
-    fn set_ping(&self, msg: &mut msg::Ping) -> Result<(), String>;
+    fn set_ping(&self, msg: &mut crate::msg::Ping) -> Result<(), String>;
     /// # Errors
     /// Returns error string if auth setup fails.
-    fn set_new_work_conn(&self, msg: &mut msg::NewWorkConn) -> Result<(), String>;
+    fn set_new_work_conn(&self, msg: &mut crate::msg::NewWorkConn) -> Result<(), String>;
 }
 
 pub trait Verifier {
     /// # Errors
     /// Returns error string if verification fails.
-    fn verify_login(&self, msg: &msg::Login) -> Result<(), String>;
+    fn verify_login(&self, msg: &crate::msg::Login) -> Result<(), String>;
     /// # Errors
     /// Returns error string if verification fails.
-    fn verify_ping(&self, msg: &msg::Ping) -> Result<(), String>;
+    fn verify_ping(&self, msg: &crate::msg::Ping) -> Result<(), String>;
     /// # Errors
     /// Returns error string if verification fails.
-    fn verify_new_work_conn(&self, msg: &msg::NewWorkConn) -> Result<(), String>;
-}
-
-pub struct TokenAuth {
-    additional_scopes: Vec<AuthScope>,
-    token: String,
-}
-
-impl TokenAuth {
-    #[must_use]
-    pub fn new(additional_scopes: Vec<AuthScope>, token: String) -> Self {
-        Self {
-            additional_scopes,
-            token,
-        }
-    }
-
-    fn has_scope(&self, scope: &AuthScope) -> bool {
-        self.additional_scopes.contains(scope)
-    }
-}
-
-impl Setter for TokenAuth {
-    fn set_login(&self, login: &mut msg::Login) -> Result<(), String> {
-        let ts = login.timestamp.unwrap_or(0);
-        login.privilege_key = Some(get_auth_key(&self.token, ts));
-        Ok(())
-    }
-
-    fn set_ping(&self, ping: &mut msg::Ping) -> Result<(), String> {
-        if !self.has_scope(&AuthScope::HeartBeats) {
-            return Ok(());
-        }
-        let ts = chrono::Utc::now().timestamp();
-        ping.timestamp = Some(ts);
-        ping.privilege_key = Some(get_auth_key(&self.token, ts));
-        Ok(())
-    }
-
-    fn set_new_work_conn(&self, msg: &mut msg::NewWorkConn) -> Result<(), String> {
-        if !self.has_scope(&AuthScope::NewWorkConns) {
-            return Ok(());
-        }
-        let ts = chrono::Utc::now().timestamp();
-        msg.timestamp = Some(ts);
-        msg.privilege_key = Some(get_auth_key(&self.token, ts));
-        Ok(())
-    }
-}
-
-impl Verifier for TokenAuth {
-    fn verify_login(&self, login: &msg::Login) -> Result<(), String> {
-        let ts = login.timestamp.unwrap_or(0);
-        let pk = login.privilege_key.as_deref().unwrap_or("");
-        let expected = get_auth_key(&self.token, ts);
-        if !constant_time_eq(&expected, pk) {
-            return Err("token in login doesn't match token from configuration".into());
-        }
-        Ok(())
-    }
-
-    fn verify_ping(&self, ping: &msg::Ping) -> Result<(), String> {
-        if !self.has_scope(&AuthScope::HeartBeats) {
-            return Ok(());
-        }
-        let ts = ping.timestamp.unwrap_or(0);
-        let pk = ping.privilege_key.as_deref().unwrap_or("");
-        let expected = get_auth_key(&self.token, ts);
-        if !constant_time_eq(&expected, pk) {
-            return Err("token in heartbeat doesn't match token from configuration".into());
-        }
-        Ok(())
-    }
-
-    fn verify_new_work_conn(&self, msg: &msg::NewWorkConn) -> Result<(), String> {
-        if !self.has_scope(&AuthScope::NewWorkConns) {
-            return Ok(());
-        }
-        let ts = msg.timestamp.unwrap_or(0);
-        let pk = msg.privilege_key.as_deref().unwrap_or("");
-        let expected = get_auth_key(&self.token, ts);
-        if !constant_time_eq(&expected, pk) {
-            return Err("token in NewWorkConn doesn't match token from configuration".into());
-        }
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// OidcAuth — OIDC client credentials flow for token acquisition
-// ---------------------------------------------------------------------------
-
-#[allow(dead_code)]
-pub struct OidcAuth {
-    config: AuthOIDCClientConfig,
-    token: Arc<RwLock<Option<String>>>,
-    expires_at: Arc<RwLock<Option<i64>>>,
-}
-
-#[allow(dead_code)]
-impl OidcAuth {
-    #[must_use]
-    pub fn new(config: AuthOIDCClientConfig) -> Self {
-        Self {
-            config,
-            token: Arc::new(RwLock::new(None)),
-            expires_at: Arc::new(RwLock::new(None)),
-        }
-    }
-
-    async fn is_token_expired(&self) -> bool {
-        let expires_at = self.expires_at.read().await;
-        match *expires_at {
-            Some(ts) => {
-                let now = chrono::Utc::now().timestamp();
-                ts - now < 60
-            }
-            None => true,
-        }
-    }
-
-    async fn acquire_token(&self) -> Result<String, String> {
-        if self.config.client_id.is_empty() {
-            return Err("OIDC client_id is required".into());
-        }
-        if self.config.token_endpoint_url.is_empty() {
-            return Err("OIDC token_endpoint_url is required".into());
-        }
-
-        let client = reqwest::Client::new();
-        let mut params = std::collections::HashMap::new();
-        params.insert("grant_type", "client_credentials");
-        params.insert("client_id", &self.config.client_id);
-        params.insert("client_secret", &self.config.client_secret);
-
-        let resp = client
-            .post(&self.config.token_endpoint_url)
-            .form(&params)
-            .send()
-            .await
-            .map_err(|e| format!("OIDC request failed: {e}"))?;
-
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("OIDC response parse failed: {e}"))?;
-
-        let token = body
-            .get("access_token")
-            .and_then(|v| v.as_str())
-            .ok_or("OIDC response missing access_token")?;
-
-        let expires_in = body
-            .get("expires_in")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(3600);
-
-        let expires_at = chrono::Utc::now().timestamp() + expires_in - 60;
-
-        *self.token.write().await = Some(token.to_string());
-        *self.expires_at.write().await = Some(expires_at);
-
-        Ok(token.to_string())
-    }
-
-    async fn get_token(&self) -> Result<String, String> {
-        if !self.is_token_expired().await {
-            let token = self.token.read().await;
-            if let Some(t) = token.clone() {
-                return Ok(t);
-            }
-        }
-
-        self.acquire_token().await
-    }
-}
-
-impl Setter for OidcAuth {
-    fn set_login(&self, msg: &mut msg::Login) -> Result<(), String> {
-        let ts = msg.timestamp.unwrap_or(0);
-        let stub_token = format!("oidc_stub_token_{ts}");
-        msg.privilege_key = Some(get_auth_key(&stub_token, ts));
-        Ok(())
-    }
-
-    fn set_ping(&self, msg: &mut msg::Ping) -> Result<(), String> {
-        let ts = chrono::Utc::now().timestamp();
-        let stub_token = format!("oidc_stub_token_{ts}");
-        msg.timestamp = Some(ts);
-        msg.privilege_key = Some(get_auth_key(&stub_token, ts));
-        Ok(())
-    }
-
-    fn set_new_work_conn(&self, msg: &mut msg::NewWorkConn) -> Result<(), String> {
-        let ts = chrono::Utc::now().timestamp();
-        let stub_token = format!("oidc_stub_token_{ts}");
-        msg.timestamp = Some(ts);
-        msg.privilege_key = Some(get_auth_key(&stub_token, ts));
-        Ok(())
-    }
-}
-
-impl Verifier for OidcAuth {
-    fn verify_login(&self, login: &msg::Login) -> Result<(), String> {
-        let ts = login.timestamp.unwrap_or(0);
-        let stub_token = format!("oidc_stub_token_{ts}");
-        let pk = login.privilege_key.as_deref().unwrap_or("");
-        let expected = get_auth_key(&stub_token, ts);
-        if !constant_time_eq(&expected, pk) {
-            return Err("token in login doesn't match OIDC token".into());
-        }
-        Ok(())
-    }
-
-    fn verify_ping(&self, ping: &msg::Ping) -> Result<(), String> {
-        let ts = ping.timestamp.unwrap_or(0);
-        let stub_token = format!("oidc_stub_token_{ts}");
-        let pk = ping.privilege_key.as_deref().unwrap_or("");
-        let expected = get_auth_key(&stub_token, ts);
-        if !constant_time_eq(&expected, pk) {
-            return Err("token in ping doesn't match OIDC token".into());
-        }
-        Ok(())
-    }
-
-    fn verify_new_work_conn(&self, msg: &msg::NewWorkConn) -> Result<(), String> {
-        let ts = msg.timestamp.unwrap_or(0);
-        let stub_token = format!("oidc_stub_token_{ts}");
-        let pk = msg.privilege_key.as_deref().unwrap_or("");
-        let expected = get_auth_key(&stub_token, ts);
-        if !constant_time_eq(&expected, pk) {
-            return Err("token in NewWorkConn doesn't match OIDC token".into());
-        }
-        Ok(())
-    }
+    fn verify_new_work_conn(&self, msg: &crate::msg::NewWorkConn) -> Result<(), String>;
 }
 
 pub struct AlwaysPass;
 
 impl Verifier for AlwaysPass {
-    fn verify_login(&self, _: &msg::Login) -> Result<(), String> {
+    fn verify_login(&self, _: &crate::msg::Login) -> Result<(), String> {
         Ok(())
     }
-    fn verify_ping(&self, _: &msg::Ping) -> Result<(), String> {
+    fn verify_ping(&self, _: &crate::msg::Ping) -> Result<(), String> {
         Ok(())
     }
-    fn verify_new_work_conn(&self, _: &msg::NewWorkConn) -> Result<(), String> {
+    fn verify_new_work_conn(&self, _: &crate::msg::NewWorkConn) -> Result<(), String> {
         Ok(())
     }
 }
@@ -477,49 +241,6 @@ mod tests {
         assert!(constant_time_eq("abc", "abc"));
         assert!(!constant_time_eq("abc", "abd"));
         assert!(!constant_time_eq("abc", "abcd"));
-    }
-
-    #[test]
-    fn test_token_auth_verify_login() {
-        let auth = TokenAuth::new(vec![], "secret123".into());
-        let mut login = msg::Login {
-            version: Some("0.1.0".into()),
-            timestamp: Some(1234567890),
-            ..Default::default()
-        };
-        auth.set_login(&mut login).unwrap();
-        assert!(auth.verify_login(&login).is_ok());
-    }
-
-    #[test]
-    fn test_token_auth_verify_wrong_token() {
-        let auth = TokenAuth::new(vec![], "correct_token".into());
-        let login = msg::Login {
-            version: Some("0.1.0".into()),
-            timestamp: Some(1234567890),
-            privilege_key: Some(get_auth_key("wrong_token", 1234567890)),
-            ..Default::default()
-        };
-        assert!(auth.verify_login(&login).is_err());
-    }
-
-    #[test]
-    fn test_token_auth_verify_ping_with_scope() {
-        let auth = TokenAuth::new(vec![AuthScope::HeartBeats], "secret".into());
-        let mut ping = msg::Ping::default();
-        auth.set_ping(&mut ping).unwrap();
-        assert!(ping.privilege_key.is_some());
-        assert!(ping.timestamp.unwrap() > 0);
-        assert!(auth.verify_ping(&ping).is_ok());
-    }
-
-    #[test]
-    fn test_token_auth_ping_without_scope() {
-        let auth = TokenAuth::new(vec![], "secret".into());
-        let mut ping = msg::Ping::default();
-        auth.set_ping(&mut ping).unwrap();
-        assert!(ping.privilege_key.is_none());
-        assert!(auth.verify_ping(&ping).is_ok());
     }
 
     #[tokio::test]
@@ -567,7 +288,7 @@ mod tests {
         let token = source.read_token_sync().unwrap();
         assert_eq!(token, "sync_file_token");
         
-        std::fs::remove_file(temp_file).unwrap();
+        std::fs::remove_file(&temp_file).unwrap();
     }
 
     #[tokio::test]
@@ -632,90 +353,5 @@ mod tests {
             TokenSource::Inline(s) => assert!(s.is_empty()),
             _ => panic!("expected Inline variant"),
         }
-    }
-
-    #[test]
-    fn test_oidc_auth_set_login() {
-        let config = AuthOIDCClientConfig {
-            client_id: "test_client".into(),
-            token_endpoint_url: "https://idp.example.com/token".into(),
-            ..Default::default()
-        };
-        let auth = OidcAuth::new(config);
-        let mut login = msg::Login {
-            version: Some("0.1.0".into()),
-            timestamp: Some(1234567890),
-            ..Default::default()
-        };
-        auth.set_login(&mut login).unwrap();
-        assert!(login.privilege_key.is_some());
-    }
-
-    #[test]
-    fn test_oidc_auth_set_ping() {
-        let config = AuthOIDCClientConfig {
-            client_id: "test_client".into(),
-            token_endpoint_url: "https://idp.example.com/token".into(),
-            ..Default::default()
-        };
-        let auth = OidcAuth::new(config);
-        let mut ping = msg::Ping::default();
-        auth.set_ping(&mut ping).unwrap();
-        assert!(ping.privilege_key.is_some());
-        assert!(ping.timestamp.is_some());
-    }
-
-    #[test]
-    fn test_oidc_auth_set_new_work_conn() {
-        let config = AuthOIDCClientConfig {
-            client_id: "test_client".into(),
-            token_endpoint_url: "https://idp.example.com/token".into(),
-            ..Default::default()
-        };
-        let auth = OidcAuth::new(config);
-        let mut msg = msg::NewWorkConn::default();
-        auth.set_new_work_conn(&mut msg).unwrap();
-        assert!(msg.privilege_key.is_some());
-        assert!(msg.timestamp.is_some());
-    }
-
-    #[test]
-    fn test_oidc_auth_missing_client_id() {
-        let config = AuthOIDCClientConfig {
-            client_id: "".into(),
-            token_endpoint_url: "https://idp.example.com/token".into(),
-            ..Default::default()
-        };
-        let auth = OidcAuth::new(config);
-        let mut login = msg::Login::default();
-        let result = auth.set_login(&mut login);
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_oidc_auth_acquire_token() {
-        let config = AuthOIDCClientConfig {
-            client_id: "test_client".into(),
-            client_secret: "test_secret".into(),
-            token_endpoint_url: "https://idp.example.com/token".into(),
-            ..Default::default()
-        };
-        let auth = OidcAuth::new(config);
-        let result = auth.acquire_token().await;
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert!(err.contains("OIDC request failed"));
-    }
-
-    #[tokio::test]
-    async fn test_oidc_auth_acquire_token_missing_endpoint() {
-        let config = AuthOIDCClientConfig {
-            client_id: "test_client".into(),
-            token_endpoint_url: "".into(),
-            ..Default::default()
-        };
-        let auth = OidcAuth::new(config);
-        let result = auth.acquire_token().await;
-        assert!(result.is_err());
     }
 }
