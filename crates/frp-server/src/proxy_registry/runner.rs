@@ -132,10 +132,8 @@ async fn bridge_user_to_work_conn(
         if let Err(e) = join_with_options(user_conn, work_conn, use_encryption, use_compression, encryption_token).await {
             tracing::debug!(proxy = %proxy_name, error = %e, "join_with_options ended");
         }
-    } else {
-        if let Err(e) = join(user_conn, work_conn).await {
-            tracing::debug!(proxy = %proxy_name, error = %e, "join ended");
-        }
+    } else if let Err(e) = join(user_conn, work_conn).await {
+        tracing::debug!(proxy = %proxy_name, error = %e, "join ended");
     }
     Ok(())
 }
