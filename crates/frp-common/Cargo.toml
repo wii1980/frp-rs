@@ -84,6 +84,10 @@ path = "../../tests/e2e_vhost_routing.rs"
 name = "e2e_quic_transport"
 path = "../../tests/e2e_quic_transport.rs"
 
+[[test]]
+name = "e2e_websocket_proxy"
+path = "../../tests/e2e_websocket_proxy.rs"
+
 [dependencies]
 tokio = { workspace = true }
 serde = { workspace = true }
