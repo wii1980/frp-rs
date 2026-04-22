@@ -45,8 +45,48 @@ name = "e2e_tcp_proxy"
 path = "../../tests/e2e_tcp_proxy.rs"
 
 [[test]]
+name = "e2e_yamux_mux"
+path = "../../tests/e2e_yamux_mux.rs"
+
+[[test]]
 name = "go_compat"
 path = "../../tests/go_compat.rs"
+
+[[test]]
+name = "e2e_tls_transport"
+path = "../../tests/e2e_tls_transport.rs"
+
+[[test]]
+name = "e2e_https_proxy"
+path = "../../tests/e2e_https_proxy.rs"
+
+[[test]]
+name = "e2e_udp_proxy"
+path = "../../tests/e2e_udp_proxy.rs"
+
+[[test]]
+name = "e2e_sudp_proxy"
+path = "../../tests/e2e_sudp_proxy.rs"
+
+[[test]]
+name = "e2e_stcp_proxy"
+path = "../../tests/e2e_stcp_proxy.rs"
+
+[[test]]
+name = "e2e_load_balancer"
+path = "../../tests/e2e_load_balancer.rs"
+
+[[test]]
+name = "e2e_allow_ports"
+path = "../../tests/e2e_allow_ports.rs"
+
+[[test]]
+name = "e2e_vhost_routing"
+path = "../../tests/e2e_vhost_routing.rs"
+
+[[test]]
+name = "e2e_quic_transport"
+path = "../../tests/e2e_quic_transport.rs"
 
 [dependencies]
 tokio = { workspace = true }
