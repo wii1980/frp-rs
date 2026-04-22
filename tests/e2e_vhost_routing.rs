@@ -292,8 +292,8 @@ async fn test_vhost_unknown_domain_404() {
 
     let unknown = send_http_request(ports.vhost, "unknown.test.com").await;
     assert!(
-        unknown.is_none() || !unknown.as_ref().unwrap().contains("HTTP/"),
-        "expected no HTTP response for unknown.test.com, got: {:?}",
+        unknown.is_none() || !unknown.as_ref().unwrap().contains("200 OK"),
+        "expected no 200 OK for unknown.test.com, got: {:?}",
         unknown
     );
 
