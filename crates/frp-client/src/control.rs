@@ -371,39 +371,51 @@ impl Control {
             None
         };
 
-        let wrapper = ProxyWrapper::new(proxy_config);
-        let local_addr = wrapper.local_addr();
+        let wrapper = ProxyWrapper::new(proxy_config.clone());
+        let proxy_type = proxy_config.r#type.clone();
 
-        tracing::info!(proxy = %proxy_name, local = %local_addr, "connecting to local service");
-
-        let local_conn = TcpStream::connect(&local_addr).await.map_err(|e| {
-            tracing::error!(proxy = %proxy_name, target = %local_addr, error = %e, "local connect failed");
-            anyhow::anyhow!("failed to connect to local service {local_addr}: {e}")
-        })?;
-
-        tracing::info!(proxy = %proxy_name, local = %local_addr, "local connection established, starting join");
-
-        wrapper.connection_opened();
-
-        let result = if use_encryption || use_compression {
-            crate::proxy_wrapper::join_split_with_options(
-                reader, writer, local_conn,
-                use_encryption, use_compression,
-                encryption_token,
-            ).await
+        if proxy_type == "udp" {
+            // UDP proxies need special handling via UdpPacket message protocol
+            let stream = reader.unsplit(writer);
+            crate::proxy_wrapper::in_udp_work_conn(
+                stream,
+                start_work_conn,
+                &wrapper,
+            ).await?;
         } else {
-            crate::proxy_wrapper::join_split(reader, writer, local_conn).await
-        };
+            let local_addr = wrapper.local_addr();
 
-        wrapper.connection_closed();
+            tracing::info!(proxy = %proxy_name, local = %local_addr, "connecting to local service");
 
-        match result {
-            Ok(()) => {
-                tracing::info!(proxy = %proxy_name, "connection closed normally");
-            }
-            Err(e) => {
-                tracing::error!(proxy = %proxy_name, error = %e, "join error");
-                return Err(e);
+            let local_conn = TcpStream::connect(&local_addr).await.map_err(|e| {
+                tracing::error!(proxy = %proxy_name, target = %local_addr, error = %e, "local connect failed");
+                anyhow::anyhow!("failed to connect to local service {local_addr}: {e}")
+            })?;
+
+            tracing::info!(proxy = %proxy_name, local = %local_addr, "local connection established, starting join");
+
+            wrapper.connection_opened();
+
+            let result = if use_encryption || use_compression {
+                crate::proxy_wrapper::join_split_with_options(
+                    reader, writer, local_conn,
+                    use_encryption, use_compression,
+                    encryption_token,
+                ).await
+            } else {
+                crate::proxy_wrapper::join_split(reader, writer, local_conn).await
+            };
+
+            wrapper.connection_closed();
+
+            match result {
+                Ok(()) => {
+                    tracing::info!(proxy = %proxy_name, "connection closed normally");
+                }
+                Err(e) => {
+                    tracing::error!(proxy = %proxy_name, error = %e, "join error");
+                    return Err(e);
+                }
             }
         }
 

@@ -4,6 +4,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use super::io::join;
 use super::ProxyWrapper;
 use frp_common::msg::{read_msg, write_msg, StartWorkConn, UdpPacket, TYPE_UDP_PACKET};
+use frp_common::transport::connector::AsyncStream;
 
 /// Handle an incoming work connection.
 ///
@@ -59,7 +60,7 @@ pub async fn in_work_conn(
 #[allow(clippy::missing_errors_doc)]
 #[allow(clippy::missing_panics_doc)]
 pub async fn in_udp_work_conn(
-    work_conn: TcpStream,
+    work_conn: Box<dyn AsyncStream>,
     _start_work_conn: StartWorkConn,
     proxy: &ProxyWrapper,
 ) -> anyhow::Result<()> {
