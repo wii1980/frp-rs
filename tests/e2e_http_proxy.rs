@@ -36,6 +36,7 @@ async fn start_frps(tag: &str, ports: &Ports, _tmp: &mut TempFiles) -> anyhow::R
 bind_addr = "127.0.0.1"
 bind_port = {frps}
 vhost_http_port = {vhost}
+transport.tcp_mux = false
 log.level = "debug"
 "#,
         frps = ports.frps,

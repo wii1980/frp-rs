@@ -32,6 +32,7 @@ async fn start_frps_with_ssh(
 bind_addr = "127.0.0.1"
 bind_port = {frps}
 ssh_tunnel_gateway.bind_port = {ssh}
+transport.tcp_mux = false
 log.level = "debug"
 "#,
         frps = ports.frps,

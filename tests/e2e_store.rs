@@ -48,6 +48,7 @@ async fn start_frps_with_admin(
         r#"
 bind_addr = "127.0.0.1"
 bind_port = {frps}
+transport.tcp_mux = false
 web_server.addr = "127.0.0.1"
 web_server.port = {admin}
 web_server.user = "admin"
