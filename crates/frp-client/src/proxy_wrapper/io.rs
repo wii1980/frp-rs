@@ -146,3 +146,91 @@ where
         Err(e) => Err(e.into()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn test_join_bidirectional_data_copy() {
+        let (mut a_client, mut a_server) = tokio::io::duplex(4096);
+        let (mut b_client, mut b_server) = tokio::io::duplex(4096);
+
+        let relay = tokio::spawn(async move { join(&mut a_server, &mut b_server).await });
+
+        let a_to_b = tokio::spawn(async move {
+            a_client.write_all(b"hello from A").await.unwrap();
+            a_client.shutdown().await.unwrap();
+        });
+
+        let b_recv = tokio::spawn(async move {
+            let mut buf = vec![0u8; 64];
+            let n = b_client.read(&mut buf).await.unwrap();
+            buf.truncate(n);
+            buf
+        });
+
+        a_to_b.await.unwrap();
+        let received = b_recv.await.unwrap();
+        assert_eq!(&received, b"hello from A");
+
+        relay.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_join_normal_eof_is_ok() {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+
+        a.write_all(b"data").await.unwrap();
+        drop(a);
+
+        let result = join(&mut b, &mut tokio::io::empty()).await;
+        assert!(result.is_ok(), "join should return Ok on normal EOF: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn test_join_split_bidirectional() {
+        let (a_client, a_server) = tokio::io::duplex(4096);
+        let (mut b_client, mut b_server) = tokio::io::duplex(4096);
+
+        let (a_read, a_write) = tokio::io::split(a_server);
+
+        let relay = tokio::spawn(async move { join_split(a_read, a_write, &mut b_server).await });
+
+        let mut a_client = a_client;
+        a_client.write_all(b"split-test").await.unwrap();
+        a_client.shutdown().await.unwrap();
+
+        let mut buf = vec![0u8; 64];
+        let n = b_client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"split-test");
+
+        drop(a_client);
+        drop(b_client);
+
+        relay.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_join_with_options_plaintext() {
+        let (mut a_client, mut a_server) = tokio::io::duplex(4096);
+        let (mut b_client, mut b_server) = tokio::io::duplex(4096);
+
+        let relay = tokio::spawn(async move {
+            join_with_options(&mut a_server, &mut b_server, false, false, None).await
+        });
+
+        a_client.write_all(b"plaintext works").await.unwrap();
+        a_client.shutdown().await.unwrap();
+
+        let mut buf = vec![0u8; 64];
+        let n = b_client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"plaintext works");
+
+        drop(a_client);
+        drop(b_client);
+
+        relay.await.unwrap().unwrap();
+    }
+}
