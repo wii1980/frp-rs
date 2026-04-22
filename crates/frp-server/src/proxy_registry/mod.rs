@@ -34,6 +34,7 @@ pub struct ProxyRuntime {
     pub use_encryption: bool,
     pub use_compression: bool,
     pub auth_token: String,
+    pub secret_key: String,
     /// The `run_id` of the control connection that owns this proxy.
     /// Populated for TCP proxies registered via work-conn mode.
     pub run_id: Option<String>,
@@ -106,6 +107,7 @@ impl ProxyRegistry {
             use_encryption,
             use_compression,
             auth_token: auth_token.clone(),
+            secret_key: String::new(),
             run_id: Some(run_id_for_runtime),
             shutdown_tx: shutdown_tx.clone(),
         };
@@ -157,6 +159,7 @@ impl ProxyRegistry {
         use_encryption: bool,
         use_compression: bool,
         auth_token: String,
+        secret_key: String,
     ) -> anyhow::Result<()> {
         let proxy_name = name.clone();
 
@@ -177,6 +180,7 @@ impl ProxyRegistry {
             use_encryption,
             use_compression,
             auth_token,
+            secret_key,
             run_id: Some(run_id),
             shutdown_tx,
         };
@@ -218,6 +222,7 @@ impl ProxyRegistry {
             use_encryption: false,
             use_compression: false,
             auth_token: String::new(),
+            secret_key: String::new(),
             run_id: Some(run_id.clone()),
             shutdown_tx: shutdown_tx.clone(),
         };
@@ -287,6 +292,7 @@ impl ProxyRegistry {
             use_encryption,
             use_compression,
             auth_token,
+            secret_key: String::new(),
             run_id: Some(run_id),
             shutdown_tx: shutdown_tx.clone(),
         };
@@ -346,6 +352,7 @@ impl ProxyRegistry {
             use_encryption: false,
             use_compression: false,
             auth_token: String::new(),
+            secret_key: String::new(),
             run_id: None,
             shutdown_tx: shutdown_tx.clone(),
         };
@@ -412,6 +419,7 @@ impl ProxyRegistry {
             use_encryption: false,
             use_compression: false,
             auth_token: String::new(),
+            secret_key: String::new(),
             run_id: None,
             shutdown_tx,
         };
@@ -529,6 +537,7 @@ mod tests {
             use_encryption: false,
             use_compression: false,
             auth_token: String::new(),
+            secret_key: String::new(),
             run_id: None,
             shutdown_tx,
         };
@@ -611,6 +620,7 @@ mod tests {
             use_encryption: false,
             use_compression: false,
             auth_token: String::new(),
+            secret_key: String::new(),
             run_id: None,
             shutdown_tx,
         };

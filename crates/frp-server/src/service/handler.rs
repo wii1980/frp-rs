@@ -105,6 +105,23 @@ where
         return Ok(());
     };
 
+    // Validate visitor sign_key against proxy's stored secret_key
+    if let Some(proxy) = pr.get(&proxy_name) {
+        if !proxy.secret_key.is_empty() {
+            let visitor_timestamp = visitor_conn.timestamp.unwrap_or_default();
+            let visitor_sign_key = visitor_conn.sign_key.clone().unwrap_or_default();
+            let expected_key = auth::get_auth_key(&proxy.secret_key, visitor_timestamp);
+            if !auth::constant_time_eq(&visitor_sign_key, &expected_key) {
+                let resp = msg::NewVisitorConnResp {
+                    proxy_name: Some(proxy_name.clone()),
+                    error: Some(format!("visitor connection of [{proxy_name}] auth failed")),
+                };
+                let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+                return Ok(());
+            }
+        }
+    }
+
     let Some(control) = cm.get(&run_id) else {
         let resp = msg::NewVisitorConnResp {
             proxy_name: Some(proxy_name.clone()),
@@ -460,6 +477,23 @@ async fn handle_stcp_visitor_connection(
         let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
         return Ok(());
     };
+
+    // Validate visitor sign_key against proxy's stored secret_key
+    if let Some(proxy) = pr.get(&proxy_name) {
+        if !proxy.secret_key.is_empty() {
+            let visitor_timestamp = visitor_conn.timestamp.unwrap_or_default();
+            let visitor_sign_key = visitor_conn.sign_key.clone().unwrap_or_default();
+            let expected_key = auth::get_auth_key(&proxy.secret_key, visitor_timestamp);
+            if !auth::constant_time_eq(&visitor_sign_key, &expected_key) {
+                let resp = msg::NewVisitorConnResp {
+                    proxy_name: Some(proxy_name.clone()),
+                    error: Some(format!("visitor connection of [{proxy_name}] auth failed")),
+                };
+                let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+                return Ok(());
+            }
+        }
+    }
 
     let Some(control) = cm.get(&run_id) else {
         let resp = msg::NewVisitorConnResp {
@@ -898,6 +932,7 @@ async fn handle_new_proxy(
                 }
             }
             "stcp" => {
+                let sk = new_proxy.sk.clone().unwrap_or_default();
                 pr.register_stcp_proxy(
                     proxy_name.clone(),
                     local_ip,
@@ -906,6 +941,7 @@ async fn handle_new_proxy(
                     use_encryption,
                     use_compression,
                     token.to_string(),
+                    sk,
                 ).await
             }
             "tcpmux" => {

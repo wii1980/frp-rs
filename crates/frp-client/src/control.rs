@@ -445,6 +445,7 @@ impl Control {
             subdomain: Some(proxy.domain.subdomain.clone()),
             metas: Some(metas),
             multiplexer: if proxy.multiplexer.is_empty() { None } else { Some(proxy.multiplexer.clone()) },
+            sk: if proxy.secret_key.is_empty() { None } else { Some(proxy.secret_key.clone()) },
             ..Default::default()
         };
 
