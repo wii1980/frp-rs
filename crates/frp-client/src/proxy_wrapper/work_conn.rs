@@ -83,20 +83,22 @@ pub async fn in_udp_work_conn(
     let local_udp = Arc::new(local_udp);
     let local_udp_for_response = Arc::clone(&local_udp);
     let proxy_name_for_response = proxy_name.clone();
+    let remote_addr = Arc::new(tokio::sync::Mutex::new(None::<String>));
+    let remote_addr_for_writer = Arc::clone(&remote_addr);
 
     let forward_to_udp = async move {
         let mut work_reader = work_reader;
         let local_udp = local_udp;
+        let remote_addr = remote_addr;
 
         loop {
             match read_msg::<_, UdpPacket>(&mut work_reader).await {
                 Ok(udp_packet) => {
                     let content = udp_packet.content.unwrap_or_default();
-                    let _remote_addr: std::net::SocketAddr = udp_packet
-                        .remote_addr
-                        .as_ref()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
+
+                    if let Some(ref addr) = udp_packet.remote_addr {
+                        *remote_addr.lock().await = Some(addr.clone());
+                    }
 
                     tracing::debug!(
                         proxy = %proxy_name,
@@ -128,6 +130,7 @@ pub async fn in_udp_work_conn(
         let local_udp = local_udp_for_response;
         let local_addr = local_addr;
         let proxy_name = proxy_name_for_response;
+        let remote_addr = remote_addr_for_writer;
 
         let mut buf = vec![0u8; 65535];
         loop {
@@ -145,10 +148,11 @@ pub async fn in_udp_work_conn(
                         "received UDP response from local"
                     );
 
+                    let raddr = remote_addr.lock().await.clone();
                     let resp = UdpPacket {
                         content: Some(response_data),
                         local_addr: Some(local_addr.clone()),
-                        remote_addr: None,
+                        remote_addr: raddr,
                     };
                     if let Err(e) = write_msg(&mut work_writer, TYPE_UDP_PACKET, &resp).await {
                         tracing::error!(proxy = %proxy_name, error = %e, "failed to send UDP response");
