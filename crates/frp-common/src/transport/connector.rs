@@ -1,9 +1,13 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Mutex;
 use anyhow::Result;
 
 use super::quic::QuicConnector;
+use super::yamux::{new_client_session, open_stream, YamuxSession};
 
 /// Trait alias for async read + write streams.
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -11,11 +15,12 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 
 /// Enum-based connector for different transport protocols.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Connector {
     Tcp(TcpConnector),
     Tls(TlsConnector),
     Quic(QuicConnector),
+    Yamux(YamuxConnector),
 }
 
 impl Connector {
@@ -23,20 +28,23 @@ impl Connector {
     ///
     /// # Errors
     /// Returns error if connection fails.
-    pub async fn connect(&self, addr: &str) -> Result<Box<dyn AsyncStream>> {
+    #[must_use]
+    pub fn connect<'a>(&'a self, addr: &'a str) -> Pin<Box<dyn Future<Output = Result<Box<dyn AsyncStream>>> + Send + 'a>> {
         match self {
-            Connector::Tcp(connector) => connector.connect(addr).await,
-            Connector::Tls(connector) => connector.connect(addr).await,
-            Connector::Quic(connector) => connector.connect(addr).await,
+            Connector::Tcp(c) => Box::pin(c.connect(addr)),
+            Connector::Tls(c) => Box::pin(c.connect(addr)),
+            Connector::Quic(c) => Box::pin(c.connect(addr)),
+            Connector::Yamux(c) => Box::pin(c.connect(addr)),
         }
     }
 
     #[must_use]
     pub fn name(&self) -> &str {
         match self {
-            Connector::Tcp(connector) => connector.name(),
-            Connector::Tls(connector) => connector.name(),
-            Connector::Quic(connector) => connector.name(),
+            Connector::Tcp(c) => c.name(),
+            Connector::Tls(c) => c.name(),
+            Connector::Quic(c) => c.name(),
+            Connector::Yamux(c) => c.name(),
         }
     }
 
@@ -44,13 +52,19 @@ impl Connector {
     pub async fn close(&self) {
         match self {
             Connector::Tcp(_) | Connector::Tls(_) => {},
-            Connector::Quic(connector) => connector.close().await,
+            Connector::Quic(c) => c.close().await,
+            Connector::Yamux(c) => c.close().await,
         }
+    }
+
+    #[must_use]
+    pub fn into_yamux(self, keepalive_secs: u64) -> Self {
+        Self::Yamux(YamuxConnector::new(self, keepalive_secs))
     }
 }
 
 /// TCP connector implementation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TcpConnector {
     name: String,
 }
@@ -64,9 +78,7 @@ impl Default for TcpConnector {
 impl TcpConnector {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            name: "tcp".into(),
-        }
+        Self { name: "tcp".into() }
     }
 
     /// Connect to the target address.
@@ -85,7 +97,7 @@ impl TcpConnector {
 }
 
 /// TLS connector implementation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TlsConnector {
     name: String,
     server_name: String,
@@ -136,7 +148,7 @@ impl TlsConnector {
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let domain = rustls::pki_types::ServerName::try_from(self.server_name.as_str())
             .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
-        
+
         let tls_stream = connector.connect(domain.to_owned(), tcp_stream).await?;
         Ok(Box::new(tls_stream))
     }
@@ -144,6 +156,79 @@ impl TlsConnector {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+}
+
+enum YamuxSessionState {
+    Uninitialized,
+    Active(Box<YamuxSession<Box<dyn AsyncStream>>>),
+    Closed,
+}
+
+#[derive(Clone)]
+pub struct YamuxConnector {
+    inner: Arc<Mutex<YamuxSessionState>>,
+    base: Arc<Connector>,
+    keepalive_secs: u64,
+}
+
+impl YamuxConnector {
+    #[must_use]
+    pub fn new(base: Connector, keepalive_secs: u64) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(YamuxSessionState::Uninitialized)),
+            base: Arc::new(base),
+            keepalive_secs,
+        }
+    }
+
+    /// Connect by opening a new yamux sub-stream (initializing session if needed).
+    ///
+    /// # Errors
+    /// Returns error if the session is closed, or connection/stream open fails.
+    pub async fn connect(&self, addr: &str) -> Result<Box<dyn AsyncStream>> {
+        let mut guard = self.inner.lock().await;
+
+        match &mut *guard {
+            YamuxSessionState::Closed => {
+                anyhow::bail!("yamux session is closed");
+            }
+            YamuxSessionState::Active(session) => {
+                let stream = open_stream(session).await?;
+                Ok(Box::new(stream) as Box<dyn AsyncStream>)
+            }
+            YamuxSessionState::Uninitialized => {
+                let stream = self.base.connect(addr).await?;
+
+                let config = tokio_yamux::Config {
+                    max_stream_window_size: 6 * 1024 * 1024,
+                    enable_keepalive: true,
+                    keepalive_interval: std::time::Duration::from_secs(self.keepalive_secs),
+                    ..Default::default()
+                };
+
+                let mut session = new_client_session(stream, Some(config));
+                let sub = open_stream(&mut session).await?;
+                *guard = YamuxSessionState::Active(Box::new(session));
+                Ok(Box::new(sub) as Box<dyn AsyncStream>)
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        "yamux"
+    }
+
+    pub async fn close(&self) {
+        let mut guard = self.inner.lock().await;
+        *guard = YamuxSessionState::Closed;
+    }
+}
+
+impl std::fmt::Debug for YamuxConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YamuxConnector").finish()
     }
 }
 

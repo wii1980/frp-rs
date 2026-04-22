@@ -46,6 +46,13 @@ impl Service {
                 })
         };
 
+        let connector = if cfg.common.transport.tcp_mux {
+            let keepalive: u64 = cfg.common.transport.tcp_mux_keepalive_interval.max(1).try_into().unwrap_or(30);
+            connector.into_yamux(keepalive)
+        } else {
+            connector
+        };
+
         let mut control = Control::new(cfg.common.clone(), proxy_manager.clone(), connector);
 
         let (event_sender, event_receiver) = crate::event::channel();

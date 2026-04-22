@@ -76,7 +76,7 @@ impl AsyncWrite for QuicBiStream {
 #[allow(unsafe_code)]
 unsafe impl Send for QuicBiStream {}
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct QuicConnector {
     name: String,
     server_addr: String,

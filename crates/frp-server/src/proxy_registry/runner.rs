@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -202,6 +203,10 @@ pub(super) async fn run_tcp_proxy(
     Ok(())
 }
 
+struct UdpWorkConnEntry {
+    writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+}
+
 pub(super) async fn run_udp_proxy(
     name: String,
     listen_addr: String,
@@ -212,12 +217,10 @@ pub(super) async fn run_udp_proxy(
 ) -> anyhow::Result<()> {
     let socket = Arc::new(tokio::net::UdpSocket::bind(&listen_addr).await?);
     let mut shutdown_rx = shutdown_tx.subscribe();
+    let work_conn_map: Arc<tokio::sync::Mutex<HashMap<std::net::SocketAddr, UdpWorkConnEntry>>> =
+        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
-    tracing::info!(
-        proxy = %name,
-        listen = %listen_addr,
-        "udp proxy listening (work-conn mode)"
-    );
+    tracing::info!(proxy = %name, listen = %listen_addr, "udp proxy listening (work-conn mode)");
 
     let mut buf = vec![0u8; 65535];
 
@@ -236,26 +239,14 @@ pub(super) async fn run_udp_proxy(
                         let cm = cm.clone();
                         let stats = stats.clone();
                         let socket = socket.clone();
+                        let work_conn_map = work_conn_map.clone();
 
                         tokio::spawn(async move {
-                            match bridge_udp_over_work_conn(
-                                proxy_name.clone(),
-                                run_id,
-                                cm,
-                                &udp_data,
+                            if let Err(e) = handle_udp_packet(
+                                proxy_name.clone(), run_id, cm, &udp_data, peer_addr,
+                                socket, work_conn_map,
                             ).await {
-                                Ok(Some(response_data)) => {
-                                    stats.bytes_sent.fetch_add(response_data.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                                    if let Err(e) = socket.send_to(&response_data, peer_addr).await {
-                                        tracing::error!(proxy = %proxy_name, error = %e, "send to client failed");
-                                    }
-                                }
-                                Ok(None) => {
-                                    tracing::debug!(proxy = %proxy_name, "no response data from work conn");
-                                }
-                                Err(e) => {
-                                    tracing::error!(proxy = %proxy_name, error = %e, "udp work-conn bridge error");
-                                }
+                                tracing::error!(proxy = %proxy_name, error = %e, "udp work-conn error");
                             }
                             stats.active_connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         });
@@ -276,14 +267,28 @@ pub(super) async fn run_udp_proxy(
     Ok(())
 }
 
-async fn bridge_udp_over_work_conn(
+async fn handle_udp_packet(
     proxy_name: String,
     run_id: String,
     cm: Arc<ControlManager>,
     udp_data: &[u8],
-) -> anyhow::Result<Option<Vec<u8>>> {
-    let control = cm
-        .get(&run_id)
+    peer_addr: std::net::SocketAddr,
+    socket: Arc<tokio::net::UdpSocket>,
+    work_conn_map: Arc<tokio::sync::Mutex<HashMap<std::net::SocketAddr, UdpWorkConnEntry>>>,
+) -> anyhow::Result<()> {
+    let mut map = work_conn_map.lock().await;
+
+    if let Some(entry) = map.get_mut(&peer_addr) {
+        let udp_packet = msg::UdpPacket {
+            content: Some(udp_data.to_vec()),
+            local_addr: None,
+            remote_addr: Some(peer_addr.to_string()),
+        };
+        msg::write_msg(&mut entry.writer, msg::TYPE_UDP_PACKET, &udp_packet).await?;
+        return Ok(());
+    }
+
+    let control = cm.get(&run_id)
         .ok_or_else(|| anyhow::anyhow!("control not found for run_id {run_id}"))?;
 
     let (work_conn_rx, request_result) = {
@@ -303,24 +308,51 @@ async fn bridge_udp_over_work_conn(
 
     let start = msg::StartWorkConn {
         proxy_name: Some(proxy_name.clone()),
-        src_addr: None,
-        dst_addr: None,
-        src_port: None,
-        dst_port: None,
-        error: None,
+        src_addr: None, dst_addr: None, src_port: None, dst_port: None, error: None,
     };
     msg::write_msg(&mut work_conn, msg::TYPE_START_WORK_CONN, &start).await?;
 
     let udp_packet = msg::UdpPacket {
         content: Some(udp_data.to_vec()),
         local_addr: None,
-        remote_addr: None,
+        remote_addr: Some(peer_addr.to_string()),
     };
     msg::write_msg(&mut work_conn, msg::TYPE_UDP_PACKET, &udp_packet).await?;
 
-    let response: msg::UdpPacket = msg::read_msg(&mut work_conn).await?;
+    let (reader, writer) = tokio::io::split(work_conn);
+    map.insert(peer_addr, UdpWorkConnEntry { writer: Box::new(writer) });
 
-    Ok(response.content)
+    let socket_for_read = socket;
+    let proxy_name_for_read = proxy_name;
+    let map_for_cleanup = work_conn_map.clone();
+    drop(map);
+
+    let mut reader = reader;
+    loop {
+        match msg::read_msg::<_, msg::UdpPacket>(&mut reader).await {
+            Ok(response) => {
+                if let Some(data) = response.content {
+                    if let Err(e) = socket_for_read.send_to(&data, peer_addr).await {
+                        tracing::error!(proxy = %proxy_name_for_read, error = %e, "send to client failed");
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof) {
+                    tracing::debug!(proxy = %proxy_name_for_read, "udp work conn closed");
+                } else {
+                    tracing::error!(proxy = %proxy_name_for_read, error = %e, "udp work conn read error");
+                }
+                break;
+            }
+        }
+    }
+
+    let mut map = map_for_cleanup.lock().await;
+    map.remove(&peer_addr);
+
+    Ok(())
 }
 
 /// Run an HTTP proxy server.
