@@ -66,6 +66,7 @@ async fn start_frpc(
         r#"
 server_addr = "127.0.0.1"
 server_port = {frps}
+transport.tls.enable = false
 log.level = "debug"
 
 [[proxies]]
