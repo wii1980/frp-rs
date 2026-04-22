@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
+use std::collections::HashSet;
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub fn project_root() -> PathBuf {
@@ -22,9 +24,29 @@ pub fn bin_path(name: &str) -> PathBuf {
     target_dir.join("debug").join(name)
 }
 
+// Process-wide registry of ports already handed out by `allocate_port`, used to
+// avoid the TOCTOU race where two concurrent callers can receive the same port
+// from the kernel in rapid succession (the kernel may reuse a port we just
+// dropped since the socket was never actually in LISTEN state long enough to
+// stay reserved).
+static ALLOCATED_PORTS: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
+
 pub fn allocate_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("failed to allocate port");
-    listener.local_addr().expect("failed to get local addr").port()
+    let mut guard = ALLOCATED_PORTS.lock().expect("allocated_ports mutex poisoned");
+    let allocated = guard.get_or_insert_with(HashSet::new);
+    // Try a bounded number of times to get a port we haven't already returned.
+    for _ in 0..64 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("failed to allocate port");
+        let port = listener
+            .local_addr()
+            .expect("failed to get local addr")
+            .port();
+        drop(listener);
+        if allocated.insert(port) {
+            return port;
+        }
+    }
+    panic!("allocate_port: could not find a unique unused port after 64 attempts");
 }
 
 /// Tracks zero or more temporary files and removes them all on drop.
