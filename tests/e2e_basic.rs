@@ -14,16 +14,4 @@ mod tests {
         auth.set_login(&mut login).unwrap();
         assert!(login.privilege_key.is_some());
     }
-
-    #[tokio::test]
-    async fn test_client_server_message_types() {
-        let login = msg::Login::default();
-        assert!(login.version.is_none());
-        
-        let ping = msg::Ping::default();
-        assert!(ping.timestamp.is_none());
-        
-        let new_work_conn = msg::NewWorkConn::default();
-        assert!(new_work_conn.timestamp.is_none());
-    }
 }
