@@ -1,6 +1,6 @@
 # FRP 功能实现对比表
 
-> 生成时间: 2026-04-20
+> 生成时间: 2026-04-22
 > 对比项目: frp-go (Go版) vs frp-rs (Rust版)
 
 ---
@@ -10,14 +10,14 @@
 | # | 类别 | 功能 | frp-rs | 状态 | 备注 | 功能说明 | 绑定需求 | 代码文件 |
 |---|------|------|--------|--------|-------|----------|----------|----------|
 | **代理类型** |||||||||
-| 1 | TCP代理 | ✅ | ✅ | | 将外部TCP流量转发到内网TCP服务，支持指定remote_port监听 | 支持按端口映射、多路复用 | `frp-server/src/proxy.rs` (TcpProxy), `frp-server/src/proxy_registry.rs` (register_tcp_proxy), `frp-client/src/proxy_wrapper.rs` (in_work_conn) |
-| 2 | UDP代理 | ✅ | ✅ | | 将外部UDP流量转发到内网UDP服务，如DNS转发 | 支持按端口映射 | `frp-server/src/proxy.rs` (UdpProxy), `frp-server/src/proxy_registry.rs` (register_udp_proxy), `frp-client/src/proxy_wrapper.rs` (in_udp_work_conn) |
-| 3 | HTTP代理 | ✅ | ✅ | | 基于域名的HTTP虚拟主机路由，通过Host头分发到不同后端 | 支持custom_domains、subdomain | `frp-server/src/vhost.rs` (VhostRouter, VhostMuxer), `frp-server/src/proxy_registry.rs` (register_http_proxy), `frp-server/src/service.rs` (spawn_vhost_http_listener) |
-| 4 | HTTPS代理 | ✅ | ✅ | | 基于域名的HTTPS虚拟主机路由，TLS终止后按SNI/Host分发 | 支持custom_domains、subdomain、vhost_https_port | `frp-server/src/service.rs` (spawn_vhost_https_listener, run_vhost_https_listener), `frp-server/src/vhost.rs`, `frp-common/src/transport/tls.rs` |
-| 5 | STCP (私密TCP) | ✅ | ✅ | | 需要预共享密钥的加密TCP代理，只有持有secret_key的visitor可连接 | secret_key验证、visitor认证 | `frp-client/src/visitor.rs` (StcpVisitor, handle_stcp_connection), `frp-server/src/service.rs` (handle_new_visitor_conn), `frp-common/src/config/proxy.rs` (secret_key) |
+| 1 | TCP代理 | ✅ | ✅ | | 将外部TCP流量转发到内网TCP服务，支持指定remote_port监听 | 支持按端口映射、多路复用 | `frp-server/src/proxy.rs` (TcpProxy), `frp-server/src/proxy_registry/mod.rs` (register_tcp_proxy), `frp-client/src/proxy_wrapper/work_conn.rs` (in_work_conn) |
+| 2 | UDP代理 | ✅ | ✅ | | 将外部UDP流量转发到内网UDP服务，如DNS转发 | 支持按端口映射 | `frp-server/src/proxy.rs` (UdpProxy), `frp-server/src/proxy_registry/mod.rs` (register_udp_proxy), `frp-client/src/proxy_wrapper/work_conn.rs` (in_udp_work_conn) |
+| 3 | HTTP代理 | ✅ | ✅ | | 基于域名的HTTP虚拟主机路由，通过Host头分发到不同后端 | 支持custom_domains、subdomain | `frp-server/src/vhost.rs` (VhostRouter, VhostMuxer), `frp-server/src/proxy_registry/mod.rs` (register_http_proxy), `frp-server/src/service/vhost_listener.rs` (spawn_vhost_http_listener) |
+| 4 | HTTPS代理 | ✅ | ✅ | | 基于域名的HTTPS虚拟主机路由，TLS终止后按SNI/Host分发 | 支持custom_domains、subdomain、vhost_https_port | `frp-server/src/service/vhost_listener.rs` (spawn_vhost_https_listener, run_vhost_https_listener), `frp-server/src/vhost.rs`, `frp-common/src/transport/tls.rs` |
+| 5 | STCP (私密TCP) | ✅ | ✅ | | 需要预共享密钥的加密TCP代理，只有持有secret_key的visitor可连接 | secret_key验证、visitor认证 | `frp-client/src/visitor/stcp.rs` (StcpVisitor, handle_stcp_connection), `frp-server/src/service/handler.rs` (handle_new_visitor_conn), `frp-common/src/config/proxy.rs` (secret_key) |
 | 6 | XTCP (NAT穿透) | ✅ | ✅ | | 通过NAT打洞建立P2P直连，服务端仅做协调 | NAT打洞协调、STUN辅助 | `frp-server/src/nat_hole.rs` (NatHoleCoordinator), `frp-client/src/xtcp.rs` (XtcpVisitor, probe_external_addresses, try_connect_p2p), `frp-common/src/msg/types.rs` (NatHoleVisitor/Client/Resp) |
-| 7 | SUDP (私密UDP) | ✅ | ✅ | | 需要预共享密钥的加密UDP代理，STCP的UDP版本 | secret_key验证、UDP逐包隧道 | `frp-client/src/visitor.rs` (SudpVisitor, handle_sudp_packet), `frp-common/src/config/visitor.rs` (VisitorType::Sudp) |
-| 8 | TCPMux (TCP复用) | ✅ | ✅ | | 在单条TCP连接上多路复用HTTP CONNECT请求，支持透传模式 | tcpmux_http_connect_port、passthrough | `frp-common/src/transport/yamux.rs` (YamuxSession), `frp-server/src/proxy_registry.rs` (register_websocket_proxy), `frp-server/src/service.rs` (spawn_websocket_listener) |
+| 7 | SUDP (私密UDP) | ✅ | ✅ | | 需要预共享密钥的加密UDP代理，STCP的UDP版本 | secret_key验证、UDP逐包隧道 | `frp-client/src/visitor/sudp.rs` (SudpVisitor, handle_sudp_packet), `frp-common/src/config/visitor.rs` (VisitorType::Sudp) |
+| 8 | TCPMux (TCP复用) | ✅ | ✅ | | 在单条TCP连接上多路复用HTTP CONNECT请求，支持透传模式 | tcpmux_http_connect_port、passthrough | `frp-common/src/transport/yamux.rs` (YamuxSession), `frp-server/src/proxy_registry/mod.rs` (register_websocket_proxy), `frp-server/src/service/vhost_listener.rs` (spawn_websocket_listener) |
 | **认证方式** |||||||||
 | 9 | Token认证 | ✅ | ✅ | | 基于MD5(token+timestamp)的共享密钥认证，常量时间比较防时序攻击 | Login/Ping/NewWorkConn均携带privilege_key | `frp-common/src/auth/mod.rs` (TokenAuth, get_auth_key, constant_time_eq, Setter, Verifier) |
 | 10 | OIDC认证 | ✅ | ✅ | | 基于OAuth2 Client Credentials流程获取access_token (框架就绪，尚未完全接入控制流) | client_id、client_secret、token_endpoint_url | `frp-common/src/auth/mod.rs` (OidcAuth, acquire_token, get_token), `frp-common/src/config/client.rs` (AuthOIDCClientConfig) |
@@ -29,8 +29,8 @@
 | **传输协议** |||||||||
 | 16 | TCP传输 | ✅ | ✅ | | 基础TCP连接传输 | 支持TCP连接、keepalive | `frp-common/src/transport/connector.rs` (TcpConnector), `frp-client/src/control.rs` (connect_to_server) |
 | 17 | KCP传输 | ❌ | ❌ | 配置存在但未实现 | 基于UDP的可靠传输协议 | 配置已预留kcp_bind_port，validate()时bail | `frp-common/src/config/server.rs` (kcp_bind_port), `frp-common/src/transport/connector.rs` (rejects "kcp") |
-| 18 | QUIC传输 | ✅ | ✅ | | 基于QUIC协议的传输，使用quinn库实现 | 支持quic_bind_port、keepalive、idle_timeout | `frp-common/src/transport/quic.rs` (QuicConnector, QuicListener, QuicBiStream), `frp-server/src/service.rs` (spawn_quic_listener) |
-| 19 | WebSocket | ✅ | ✅ | | 通过WebSocket隧道传输，使用tokio-tungstenite | 支持ws://和wss://连接 | `frp-common/src/transport/websocket.rs`, `frp-server/src/proxy_registry.rs` (register_websocket_proxy) |
+| 18 | QUIC传输 | ✅ | ✅ | | 基于QUIC协议的传输，使用quinn库实现 | 支持quic_bind_port、keepalive、idle_timeout | `frp-common/src/transport/quic.rs` (QuicConnector, QuicListener, QuicBiStream), `frp-server/src/service/mod.rs` (spawn_quic_listener) |
+| 19 | WebSocket | ✅ | ✅ | | 通过WebSocket隧道传输，使用tokio-tungstenite | 支持ws://和wss://连接 | `frp-common/src/transport/websocket.rs`, `frp-server/src/proxy_registry/mod.rs` (register_websocket_proxy) |
 | 20 | WebSocket TLS | ✅ | ✅ | | TLS加密的WebSocket连接 | 依赖TLS配置 + WebSocket | `frp-common/src/transport/websocket.rs`, `frp-common/src/transport/tls.rs` |
 | **传输选项** |||||||||
 | 21 | BindAddr | ✅ | ✅ | | 服务端绑定地址 | server.bind_addr | `frp-common/src/config/server.rs` (ServerConfig.bind_addr) |
@@ -39,8 +39,8 @@
 | 24 | QUICBindPort | ✅ | ✅ | | QUIC绑定端口 | server.quic_bind_port | `frp-common/src/config/server.rs` (quic_bind_port), `frp-common/src/transport/quic.rs` |
 | 25 | ProxyBindAddr | ✅ | ✅ | | 代理服务绑定地址，默认与bind_addr相同 | server.proxy_bind_addr，complete()自动补全 | `frp-common/src/config/server.rs` (proxy_bind_addr, complete()) |
 | 26 | VhostHTTPPort | ✅ | ✅ | | HTTP虚拟主机监听端口 | server.vhost_http_port | `frp-common/src/config/server.rs` (vhost_http_port), `frp-server/src/vhost.rs` |
-| 27 | VhostHTTPSPort | ✅ | ✅ | | HTTPS虚拟主机监听端口 | server.vhost_https_port | `frp-common/src/config/server.rs` (vhost_https_port), `frp-server/src/service.rs` (run_vhost_https_listener) |
-| 28 | TCPMuxHTTPConnectPort | ✅ | ✅ | | TCP多路复用HTTP CONNECT端口 | server.tcpmux_http_connect_port | `frp-common/src/config/server.rs` (tcpmux_http_connect_port), `frp-server/src/service.rs` (spawn_websocket_listener) |
+| 27 | VhostHTTPSPort | ✅ | ✅ | | HTTPS虚拟主机监听端口 | server.vhost_https_port | `frp-common/src/config/server.rs` (vhost_https_port), `frp-server/src/service/vhost_listener.rs` (run_vhost_https_listener) |
+| 28 | TCPMuxHTTPConnectPort | ✅ | ✅ | | TCP多路复用HTTP CONNECT端口 | server.tcpmux_http_connect_port | `frp-common/src/config/server.rs` (tcpmux_http_connect_port), `frp-server/src/service/vhost_listener.rs` (spawn_websocket_listener) |
 | 29 | TCPMuxPassthrough | ✅ | ✅ | | TCP多路复用透传模式 | server.tcpmux_passthrough | `frp-common/src/config/server.rs` (tcpmux_passthrough) |
 | **TLS加密** |||||||||
 | 30 | TLS加密 | ✅ | ✅ | | 基于rustls的TLS加密传输，支持自签名证书 | 客户端TLS连接、服务端TLS接受 | `frp-common/src/transport/tls.rs` (new_client_tls_config, new_server_tls_config), `frp-common/src/transport/connector.rs` (TlsConnector) |
@@ -104,16 +104,16 @@
 | 81 | DNS | ❌ | ❌ | 未实现 | DNS服务器配置 | - | - |
 | 82 | 路由表 | ❌ | ❌ | 未实现 | 静态路由配置 | VirtualNetConfig.routes字段已存在 | `frp-client/src/virtual_net.rs` (Route结构体) |
 | **客户端插件** |||||||||
-| 83 | static_file | ⚠️ | 🟡 | 配置存在,未实现 | 静态文件服务插件，LifecyclePlugin已注册但实际文件服务未实现 | 本地文件服务 | `frp-common/src/plugin.rs` (StaticFilePlugin), `frp-common/src/config/proxy.rs` (PluginConfig) |
-| 84 | http_proxy | ⚠️ | 🟡 | 配置存在,未实现 | HTTP代理插件，LifecyclePlugin已注册 | HTTP正向代理 | `frp-common/src/plugin.rs` (HttpProxyPlugin) |
-| 85 | http2http | ⚠️ | 🟡 | 配置存在,未实现 | HTTP到HTTP转发，TrafficPlugin handle_connection返回未实现错误 | 协议转发 | `frp-common/src/plugin.rs` (Http2HttpPlugin) |
-| 86 | http2https | ⚠️ | 🟡 | 配置存在,未实现 | HTTP到HTTPS转发，TrafficPlugin handle_connection返回未实现错误 | TLS升级转发 | `frp-common/src/plugin.rs` (Http2HttpsPlugin) |
-| 87 | https2http | ⚠️ | 🟡 | 配置存在,未实现 | HTTPS到HTTP转发，TrafficPlugin handle_connection返回未实现错误 | TLS终止转发 | `frp-common/src/plugin.rs` (Https2HttpPlugin) |
-| 88 | https2https | ⚠️ | 🟡 | 配置存在,未实现 | HTTPS到HTTPS转发，TrafficPlugin handle_connection返回未实现错误 | 双向TLS转发 | `frp-common/src/plugin.rs` (Https2HttpsPlugin) |
-| 89 | socks5 | ⚠️ | 🟡 | 配置存在,未实现 | SOCKS5代理插件，LifecyclePlugin已注册 | SOCKS5协议 | `frp-common/src/plugin.rs` (Socks5Plugin) |
-| 90 | unix_domain_socket | ⚠️ | 🟡 | 配置存在,未实现 | Unix域socket转发，TrafficPlugin handle_connection返回未实现错误 | 本地socket | `frp-common/src/plugin.rs` (UnixDomainSocketPlugin) |
-| 91 | tls2raw | ⚠️ | 🟡 | 配置存在,未实现 | TLS解密后原始TCP转发，TrafficPlugin handle_connection返回未实现错误 | TLS终止 | `frp-common/src/plugin.rs` (Tls2RawPlugin) |
-| 92 | virtual_net | ⚠️ | 🟡 | 配置存在,未实现 | 虚拟网络插件，TrafficPlugin handle_connection返回未实现错误 | 虚拟网络 | `frp-common/src/plugin.rs` (VirtualNetPlugin) |
+| 83 | static_file | ⚠️ | 🟡 | 配置存在,未实现 | 静态文件服务插件，LifecyclePlugin已注册但实际文件服务未实现 | 本地文件服务 | `frp-common/src/plugin/mod.rs` (StaticFilePlugin), `frp-common/src/config/proxy.rs` (PluginConfig) |
+| 84 | http_proxy | ⚠️ | 🟡 | 配置存在,未实现 | HTTP代理插件，LifecyclePlugin已注册 | HTTP正向代理 | `frp-common/src/plugin/mod.rs` (HttpProxyPlugin) |
+| 85 | http2http | ⚠️ | 🟡 | 配置存在,未实现 | HTTP到HTTP转发，TrafficPlugin handle_connection返回未实现错误 | 协议转发 | `frp-common/src/plugin/mod.rs` (Http2HttpPlugin) |
+| 86 | http2https | ⚠️ | 🟡 | 配置存在,未实现 | HTTP到HTTPS转发，TrafficPlugin handle_connection返回未实现错误 | TLS升级转发 | `frp-common/src/plugin/mod.rs` (Http2HttpsPlugin) |
+| 87 | https2http | ⚠️ | 🟡 | 配置存在,未实现 | HTTPS到HTTP转发，TrafficPlugin handle_connection返回未实现错误 | TLS终止转发 | `frp-common/src/plugin/mod.rs` (Https2HttpPlugin) |
+| 88 | https2https | ⚠️ | 🟡 | 配置存在,未实现 | HTTPS到HTTPS转发，TrafficPlugin handle_connection返回未实现错误 | 双向TLS转发 | `frp-common/src/plugin/mod.rs` (Https2HttpsPlugin) |
+| 89 | socks5 | ⚠️ | 🟡 | 配置存在,未实现 | SOCKS5代理插件，LifecyclePlugin已注册 | SOCKS5协议 | `frp-common/src/plugin/mod.rs` (Socks5Plugin) |
+| 90 | unix_domain_socket | ⚠️ | 🟡 | 配置存在,未实现 | Unix域socket转发，TrafficPlugin handle_connection返回未实现错误 | 本地socket | `frp-common/src/plugin/mod.rs` (UnixDomainSocketPlugin) |
+| 91 | tls2raw | ⚠️ | 🟡 | 配置存在,未实现 | TLS解密后原始TCP转发，TrafficPlugin handle_connection返回未实现错误 | TLS终止 | `frp-common/src/plugin/mod.rs` (Tls2RawPlugin) |
+| 92 | virtual_net | ⚠️ | 🟡 | 配置存在,未实现 | 虚拟网络插件，TrafficPlugin handle_connection返回未实现错误 | 虚拟网络 | `frp-common/src/plugin/mod.rs` (VirtualNetPlugin) |
 | 93 | http2socks5 | ❌ | ❌ | 未实现 | HTTP到SOCKS5转换 | - | - |
 | **插件选项** |||||||||
 | 94 | local_path | ⚠️ | 🟡 | 配置 | 插件本地路径配置字段 | PluginConfig.local_path | `frp-common/src/config/proxy.rs` (PluginConfig.local_path) |
@@ -187,14 +187,13 @@
 | **后端配置** |||||||||
 | 150 | Backend LocalIP | ✅ | ✅ | | 本地服务IP地址，默认127.0.0.1 | proxy.local_ip | `frp-common/src/config/proxy.rs` (ProxyConfig.local_ip, default 127.0.0.1) |
 | 151 | Backend LocalPort | ✅ | ✅ | | 本地服务端口 | proxy.local_port | `frp-common/src/config/proxy.rs` (ProxyConfig.local_port) |
-| 152 | Backend Plugin | ✅ | ✅ | | 本地服务插件配置 | proxy.plugin | `frp-common/src/config/proxy.rs` (ProxyConfig.plugin: Option<PluginConfig>), `frp-client/src/proxy_wrapper.rs` |
-| **域名配置** |||||||||
+| 152 | Backend Plugin | ✅ | ✅ | | 本地服务插件配置 | proxy.plugin | `frp-common/src/config/proxy.rs` (ProxyConfig.plugin: Option<PluginConfig>), `frp-client/src/proxy_wrapper/mod.rs`| **域名配置** |||||||||
 | 153 | CustomDomains | ✅ | ✅ | | 自定义域名列表，用于HTTP/HTTPS代理 | domain.custom_domains | `frp-common/src/config/proxy.rs` (DomainConfig.custom_domains), `frp-server/src/vhost.rs` (VhostRouter.add_exact) |
 | 154 | SubDomain | ✅ | ✅ | | 子域名前缀，结合sub_domain_host使用 | domain.subdomain | `frp-common/src/config/proxy.rs` (DomainConfig.subdomain), `frp-common/src/config/server.rs` (sub_domain_host) |
 | **访客类型** |||||||||
-| 155 | Visitor STCP | ✅ | ✅ | | STCP访客连接器，连接到STCP代理 | secret_key认证 | `frp-client/src/visitor.rs` (StcpVisitor), `frp-common/src/config/visitor.rs` (VisitorType::Stcp) |
-| 156 | Visitor XTCP | ✅ | ✅ | | XTCP访客连接器，通过NAT打洞连接 | NAT打洞协调 | `frp-client/src/xtcp.rs` (XtcpVisitor), `frp-client/src/visitor.rs`, `frp-common/src/config/visitor.rs` (VisitorType::Xtcp) |
-| 157 | Visitor SUDP | ✅ | ✅ | | SUDP访客连接器，连接到SUDP代理 | secret_key认证 + UDP | `frp-client/src/visitor.rs` (SudpVisitor), `frp-common/src/config/visitor.rs` (VisitorType::Sudp) |
+| 155 | Visitor STCP | ✅ | ✅ | | STCP访客连接器，连接到STCP代理 | secret_key认证 | `frp-client/src/visitor/stcp.rs` (StcpVisitor), `frp-common/src/config/visitor.rs` (VisitorType::Stcp) |
+| 156 | Visitor XTCP | ✅ | ✅ | | XTCP访客连接器，通过NAT打洞连接 | NAT打洞协调 | `frp-client/src/xtcp.rs` (XtcpVisitor), `frp-client/src/visitor/mod.rs`, `frp-common/src/config/visitor.rs` (VisitorType::Xtcp) |
+| 157 | Visitor SUDP | ✅ | ✅ | | SUDP访客连接器，连接到SUDP代理 | secret_key认证 + UDP | `frp-client/src/visitor/sudp.rs` (SudpVisitor), `frp-common/src/config/visitor.rs` (VisitorType::Sudp) |
 | **访客插件** |||||||||
 | 158 | VirtualNet Visitor | ❌ | ❌ | 未实现 | 虚拟网络访客插件 | VisitorPluginConfig.type = "virtual_net" | `frp-common/src/config/visitor.rs` (VisitorPluginConfig) |
 | **NAT穿透** |||||||||
@@ -242,7 +241,7 @@
 ### 高优先级 (🔴)
 | # | 功能 | 状态 | 涉及文件 |
 |---|------|--------|----------|
-| 1 | 客户端插件实际实现 | 框架就绪/0→10 | `frp-common/src/plugin.rs` (handle_connection均返回not yet implemented) |
+| 1 | 客户端插件实际实现 | 框架就绪/0→10 | `frp-common/src/plugin/mod.rs` (handle_connection均返回not yet implemented) |
 | 2 | 控制面板界面 | 0/5 | 需前端框架 |
 | 3 | 连接池 | 0/1 | `frp-common/src/config/client.rs` (pool_count) |
 
@@ -290,18 +289,23 @@
 | `src/transport/yamux.rs` | Yamux流复用 | `new_client_session`, `new_server_session`, `YamuxSession`, `YamuxStream` |
 | `src/transport/crypto.rs` | AES-256-CFB加密 | `CryptoReader`, `CryptoWriter`, `derive_key` (SHA-256) |
 | `src/transport/snappy.rs` | Snappy压缩 | `SnappyReader`, `SnappyWriter` (唯一实现的压缩算法) |
-| `src/plugin.rs` | 插件系统 | `LifecyclePlugin`, `TrafficPlugin`, `PluginManager`, `create_traffic_plugin`, 10个插件结构体 |
+| `src/plugin/mod.rs` | 插件系统 | `LifecyclePlugin`, `TrafficPlugin`, `PluginManager`, `create_traffic_plugin` |
+| `src/plugin/lifecycle.rs` | 生命周期插件 | `StaticFilePlugin`, `HttpProxyPlugin`, `Socks5Plugin` |
+| `src/plugin/traffic.rs` | 流量插件 | `UnixDomainSocketPlugin`, `Http2HttpPlugin`, `Http2HttpsPlugin`, `Https2HttpPlugin`, `Https2HttpsPlugin`, `Tls2RawPlugin`, `VirtualNetPlugin` |
 | `src/util/limiter.rs` | 带宽限速器 | `BandwidthLimiter` (令牌桶算法) |
 
 ### 服务端 (`crates/frp-server/`)
 
 | 文件 | 功能 | 关键结构/函数 |
 |------|------|--------------|
-| `src/service.rs` | 服务主循环 | 监听器管理: TCP/TLS/QUIC/WebSocket/vhost HTTP/HTTPS/Dashboard |
+| `src/service/mod.rs` | 服务主循环 | 监听器管理: TCP/TLS/QUIC/WebSocket/vhost HTTP/HTTPS/Dashboard |
+| `src/service/handler.rs` | 消息处理 | `handle_new_proxy` (代理注册路由), `handle_new_work_conn`, `handle_new_visitor_conn` |
+| `src/service/vhost_listener.rs` | Vhost监听 | `run_vhost_http_listener`, `run_vhost_https_listener`, `run_tcpmux_http_connect_listener` |
 | `src/control.rs` | 控制连接 | `Control` (run_id, proxy_ports, work_conn通道) |
 | `src/control_manager.rs` | 控制连接管理器 | `ControlManager` (多客户端管理, add/get/del/get_all) |
 | `src/proxy.rs` | 代理实现 | `TcpProxy`, `UdpProxy`, `join`, `join_with_options` (加密+压缩), `ProxyStats` |
-| `src/proxy_registry.rs` | 代理注册表 | `ProxyRegistry`, `ProxyRuntime`, `ProxyStatus`; register/run: TCP/UDP/HTTP/WebSocket |
+| `src/proxy_registry/mod.rs` | 代理注册表 | `ProxyRegistry`, `ProxyRuntime`, `ProxyStatus`; register: TCP/UDP/HTTP/HTTPS/STCP/WebSocket/TCPMux |
+| `src/proxy_registry/runner.rs` | 代理运行器 | `run_tcp_proxy_via_work_conn`, `run_tcp_proxy_group`, `run_udp_proxy`, `run_websocket_proxy` |
 | `src/vhost.rs` | 虚拟主机路由 | `VhostRouter` (精确/通配符匹配), `VhostMuxer`, `extract_host_from_http_header` |
 | `src/dashboard.rs` | Dashboard API | `/api/health`, `/api/serverinfo`, `/api/proxy/{type}`, `/api/client`, `/metrics`; Basic Auth, TLS |
 | `src/port_manager.rs` | 端口管理 | `PortManager` (端口分配/释放/allowed_ranges) |
@@ -315,9 +319,13 @@
 |------|------|--------------|
 | `src/control.rs` | 控制连接 | `Control` (login, run, run_with_reconnect, send_ping, new_proxy, initiate_work_conn) |
 | `src/service.rs` | 服务主循环 | 客户端启动流程，串联Control/ProxyManager/VisitorManager/Event |
-| `src/proxy_wrapper.rs` | 代理包装 | `ProxyWrapper`, `in_work_conn` (TCP), `in_udp_work_conn`, `in_http_work_conn`; join_split_with_options |
+| `src/proxy_wrapper/mod.rs` | 代理包装 | `ProxyWrapper`, `ProxyPhase`, `WorkingStatus` |
+| `src/proxy_wrapper/io.rs` | 数据中继 | `join`, `join_with_options`, `join_split`, `join_split_with_options` |
+| `src/proxy_wrapper/work_conn.rs` | 工作连接处理 | `in_work_conn` (TCP), `in_udp_work_conn`, `in_http_work_conn` |
 | `src/proxy_manager.rs` | 代理管理 | `ProxyManager` (代理配置CRUD) |
-| `src/visitor.rs` | 访客连接 | `StcpVisitor`, `SudpVisitor`, `create_visitor` 工厂方法 |
+| `src/visitor/mod.rs` | 访客连接 | `create_visitor` 工厂方法 |
+| `src/visitor/stcp.rs` | STCP访客 | `StcpVisitor`, `handle_stcp_connection` |
+| `src/visitor/sudp.rs` | SUDP访客 | `SudpVisitor`, `handle_sudp_packet` |
 | `src/visitor_manager.rs` | 访客管理 | `VisitorManager` (Visitor生命周期, start_visitor/stop_visitor) |
 | `src/health.rs` | 健康检查 | `HealthMonitor` (TCP/HTTP健康检查, do_tcp_check, do_http_check, check_worker) |
 | `src/admin.rs` | 客户端Admin API | `/api/config`, `/api/proxy`, `/api/reload`; Basic Auth |
@@ -336,14 +344,31 @@
 
 | 文件 | 覆盖范围 |
 |------|----------|
-| `tests/e2e_basic.rs` | 基础端到端测试 |
+| `tests/e2e_basic.rs` | 基础认证与消息类型 |
 | `tests/e2e_tcp_proxy.rs` | TCP代理E2E |
-| `tests/e2e_http_proxy.rs` | HTTP代理E2E |
-| `tests/e2e_ssh_tunnel.rs` | SSH隧道E2E |
-| `tests/e2e_store.rs` | 存储功能E2E |
-| `tests/e2e_tcpmux.rs` | TCP多路复用E2E |
+| `tests/e2e_udp_proxy.rs` | UDP代理E2E |
+| `tests/e2e_http_proxy.rs` | HTTP代理与多域名路由E2E |
+| `tests/e2e_https_proxy.rs` | HTTPS代理E2E |
+| `tests/e2e_stcp_proxy.rs` | STCP私密TCP代理E2E |
+| `tests/e2e_sudp_proxy.rs` | SUDP私密UDP代理E2E |
+| `tests/e2e_websocket_proxy.rs` | WebSocket代理E2E |
+| `tests/e2e_tcpmux.rs` | TCP多路复用HTTP CONNECT E2E |
+| `tests/e2e_vhost_routing.rs` | 虚拟主机路由E2E |
+| `tests/e2e_load_balancer.rs` | 负载均衡分组E2E |
+| `tests/e2e_allow_ports.rs` | 端口白名单E2E |
+| `tests/e2e_tls_transport.rs` | TLS传输E2E |
+| `tests/e2e_quic_transport.rs` | QUIC传输E2E |
+| `tests/e2e_yamux_mux.rs` | Yamux流复用E2E |
 | `tests/e2e_monitor.rs` | 监控指标E2E |
-| `tests/e2e_chaos.rs` | 混沌测试 |
-| `tests/e2e_proxy.rs` | 代理通用E2E |
-| `tests/go_compat.rs` | Go版本兼容性测试 |
-| `tests/integration_test.rs` | 集成测试 |
+| `tests/e2e_store.rs` | 存储与配置重载E2E |
+| `tests/e2e_chaos.rs` | 混沌/容错测试 |
+| `tests/e2e_ssh_tunnel.rs` | SSH隧道（桩） |
+| `tests/go_compat.rs` | Go版本兼容性测试入口 |
+| `tests/go_compat/basic.rs` | Go兼容-基础连接 |
+| `tests/go_compat/http.rs` | Go兼容-HTTP代理 |
+| `tests/go_compat/udp.rs` | Go兼容-UDP代理 |
+| `tests/go_compat/stcp.rs` | Go兼容-STCP代理 |
+| `tests/go_compat/tcpmux.rs` | Go兼容-TCPMux |
+| `tests/go_compat/tls.rs` | Go兼容-TLS传输 |
+| `tests/go_compat/encryption.rs` | Go兼容-加密与压缩 |
+| `tests/go_compat/advanced.rs` | Go兼容-高级功能 |

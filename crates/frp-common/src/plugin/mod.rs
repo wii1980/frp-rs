@@ -488,6 +488,43 @@ mod tests {
     }
 
     #[test]
+    fn test_traffic_plugin_factory_https2https() {
+        let config = PluginConfig {
+            r#type: "https2https".into(),
+            local_addr: "127.0.0.1:8443".into(),
+            crt_path: "/path/to/server.crt".into(),
+            key_path: "/path/to/server.key".into(),
+            ..Default::default()
+        };
+        let plugin = create_traffic_plugin(&config).unwrap();
+        assert_eq!(plugin.name(), "https2https");
+    }
+
+    #[test]
+    fn test_traffic_plugin_factory_tls2raw() {
+        let config = PluginConfig {
+            r#type: "tls2raw".into(),
+            local_addr: "127.0.0.1:8080".into(),
+            crt_path: "/path/to/server.crt".into(),
+            key_path: "/path/to/server.key".into(),
+            ..Default::default()
+        };
+        let plugin = create_traffic_plugin(&config).unwrap();
+        assert_eq!(plugin.name(), "tls2raw");
+    }
+
+    #[test]
+    fn test_traffic_plugin_factory_virtual_net() {
+        let config = PluginConfig {
+            r#type: "virtual_net".into(),
+            local_addr: "127.0.0.1:8080".into(),
+            ..Default::default()
+        };
+        let plugin = create_traffic_plugin(&config).unwrap();
+        assert_eq!(plugin.name(), "virtual_net");
+    }
+
+    #[test]
     fn test_traffic_plugin_factory_unknown_type() {
         let config = PluginConfig {
             r#type: "unknown_plugin".into(),
