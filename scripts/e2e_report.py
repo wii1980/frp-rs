@@ -115,16 +115,21 @@ def run_unit_tests(cargo_args: List[str]) -> TestReport:
     if cargo_args:
         cmd.append("--")
         cmd.extend(cargo_args)
-    return _run_cargo_command(cmd)
+    report = _run_cargo_command(cmd)
+    report.suite_result.ignored = 0
+    report.test_cases = [tc for tc in report.test_cases if tc.status != "ignored"]
+    return report
 
 
 def run_e2e_tests(runner_args: List[str]) -> TestReport:
-    """Run E2E tests via e2e_runner.py if available, else cargo --ignored directly."""
     if E2E_RUNNER.exists():
         cmd = [sys.executable, str(E2E_RUNNER)] + runner_args
     else:
         cmd = ["cargo", "test", "--workspace", "--", "--ignored"] + runner_args
-    return _run_cargo_command(cmd)
+    report = _run_cargo_command(cmd)
+    report.suite_result.ignored = 0
+    report.test_cases = [tc for tc in report.test_cases if tc.status != "ignored"]
+    return report
 
 
 # ---------------------------------------------------------------------------
