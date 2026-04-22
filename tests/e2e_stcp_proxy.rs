@@ -8,7 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-use common::{allocate_port, bin_path, wait_for_port, wait_for_proxy_ready, TempFiles};
+use common::{allocate_port, bin_path, wait_for_port, TempFiles};
 
 #[derive(Debug)]
 struct Ports {

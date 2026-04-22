@@ -134,7 +134,7 @@ impl Control {
                 result = msg::read_raw(reader) => {
                     match result {
                         Ok((msg_type, payload)) => {
-                            if let Err(e) = self.handle_message(msg_type, &payload, writer).await {
+                            if let Err(e) = self.handle_message(msg_type, &payload, writer) {
                                 tracing::error!(error = %e, "message handling error");
                                 return Err(e);
                             }
@@ -273,7 +273,7 @@ impl Control {
         Ok(())
     }
 
-    async fn handle_message(
+    fn handle_message(
         &self,
         msg_type: u8,
         payload: &[u8],
@@ -579,7 +579,6 @@ mod tests {
         let mut writer = Vec::new();
         control
             .handle_message(msg::TYPE_PONG, &payload, &mut writer)
-            .await
             .unwrap();
     }
 
@@ -597,7 +596,6 @@ mod tests {
         let mut writer = Vec::new();
         control
             .handle_message(msg::TYPE_NEW_PROXY_RESP, &payload, &mut writer)
-            .await
             .unwrap();
     }
 
@@ -615,7 +613,6 @@ mod tests {
         let mut writer = Vec::new();
         control
             .handle_message(msg::TYPE_NEW_PROXY_RESP, &payload, &mut writer)
-            .await
             .unwrap();
     }
 
@@ -631,7 +628,6 @@ mod tests {
         let mut writer = Vec::new();
         control
             .handle_message(msg::TYPE_CLOSE_PROXY, &payload, &mut writer)
-            .await
             .unwrap();
     }
 
