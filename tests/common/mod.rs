@@ -115,6 +115,50 @@ pub async fn wait_for_proxy_ready(proxy_port: u16, probe_data: &str, timeout_sec
     panic!("proxy on port {proxy_port} not ready after {timeout_secs}s");
 }
 
+pub async fn start_echo_server(echo_port: u16) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{echo_port}").parse()?;
+
+    let handle = tokio::spawn(async move {
+        let listener = TcpListener::bind(addr).await.unwrap();
+        tracing::info!(echo_server = %addr, "echo server started");
+
+        loop {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    tracing::info!("echo server: client connected");
+                    let (reader, mut writer) = stream.split();
+                    let mut reader = BufReader::new(reader);
+
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) => {
+                                tracing::info!("echo server: connection closed");
+                                break;
+                            }
+                            Ok(_) => {
+                                tracing::debug!(received = %line.trim(), "echo server received");
+                                writer.write_all(line.as_bytes()).await.unwrap();
+                                writer.flush().await.unwrap();
+                            }
+                            Err(e) => {
+                                tracing::error!(error = %e, "echo server read error");
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    wait_for_port(echo_port).await;
+    Ok(handle)
+}
+
 /// Wait for an HTTP proxy (vhost) to become fully ready by sending an HTTP
 /// request with the given `domain` as the `Host` header.
 pub async fn wait_for_http_proxy_ready(vhost_port: u16, domain: &str) {

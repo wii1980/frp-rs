@@ -37,10 +37,6 @@ name = "e2e_basic"
 path = "../../tests/e2e_basic.rs"
 
 [[test]]
-name = "e2e_proxy"
-path = "../../tests/e2e_proxy.rs"
-
-[[test]]
 name = "e2e_tcp_proxy"
 path = "../../tests/e2e_tcp_proxy.rs"
 

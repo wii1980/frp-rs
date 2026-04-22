@@ -1,14 +1,13 @@
 mod common;
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-use common::{allocate_port, bin_path, wait_for_port, wait_for_proxy_ready, TempFiles};
+use common::{allocate_port, bin_path, start_echo_server, wait_for_port, wait_for_proxy_ready, TempFiles};
 
 #[derive(Debug)]
 struct Ports {
@@ -115,39 +114,6 @@ remote_port = {proxy}
     wait_for_port(ports.proxy).await;
     wait_for_proxy_ready(ports.proxy, "PROBE\r\n", 15).await;
     Ok(child)
-}
-
-async fn start_echo_server(echo_port: u16) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    let addr: SocketAddr = format!("127.0.0.1:{echo_port}").parse()?;
-
-    let handle = tokio::spawn(async move {
-        let listener = TcpListener::bind(addr).await.unwrap();
-        tracing::info!(echo_server = %addr, "echo server started");
-
-        loop {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let (reader, mut writer) = stream.split();
-                    let mut reader = BufReader::new(reader);
-
-                    loop {
-                        let mut line = String::new();
-                        match reader.read_line(&mut line).await {
-                            Ok(0) => break,
-                            Ok(_) => {
-                                writer.write_all(line.as_bytes()).await.unwrap();
-                                writer.flush().await.unwrap();
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                });
-            }
-        }
-    });
-
-    wait_for_port(echo_port).await;
-    Ok(handle)
 }
 
 #[tokio::test]

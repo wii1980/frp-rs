@@ -1,14 +1,13 @@
 mod common;
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-use common::{allocate_port, bin_path, wait_for_port, TempFiles};
+use common::{allocate_port, bin_path, start_echo_server, wait_for_port, TempFiles};
 
 #[derive(Debug)]
 struct Ports {
@@ -127,47 +126,6 @@ bind_port = {visitor_port}
 
     wait_for_port(ports.visitor_port).await;
     Ok(child)
-}
-
-async fn start_echo_server(echo_port: u16) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    let addr: SocketAddr = format!("127.0.0.1:{echo_port}").parse()?;
-
-    let handle = tokio::spawn(async move {
-        let listener = TcpListener::bind(addr).await.unwrap();
-        tracing::info!(echo_server = %addr, "echo server started");
-
-        loop {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    tracing::info!("echo server: client connected");
-                    let (reader, mut writer) = stream.split();
-                    let mut reader = BufReader::new(reader);
-
-                    loop {
-                        let mut line = String::new();
-                        match reader.read_line(&mut line).await {
-                            Ok(0) => {
-                                tracing::info!("echo server: connection closed");
-                                break;
-                            }
-                            Ok(_) => {
-                                tracing::debug!(received = %line.trim(), "echo server received");
-                                writer.write_all(line.as_bytes()).await.unwrap();
-                                writer.flush().await.unwrap();
-                            }
-                            Err(e) => {
-                                tracing::error!(error = %e, "echo server read error");
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
-        }
-    });
-
-    wait_for_port(echo_port).await;
-    Ok(handle)
 }
 
 #[tokio::test]

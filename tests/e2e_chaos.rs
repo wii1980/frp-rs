@@ -7,7 +7,7 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-use common::{allocate_port, bin_path, wait_for_port, wait_for_proxy_ready, TempFiles};
+use common::{allocate_port, bin_path, start_echo_server, wait_for_port, wait_for_proxy_ready, TempFiles};
 
 struct Ports {
     frps: u16,
@@ -120,40 +120,6 @@ remote_port = {proxy}
     path
 }
 
-async fn start_echo_server(echo_port: u16) -> tokio::task::JoinHandle<()> {
-    let handle = tokio::spawn(async move {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        use tokio::net::TcpListener;
-
-        let addr: std::net::SocketAddr = format!("127.0.0.1:{echo_port}").parse().unwrap();
-        let listener = TcpListener::bind(addr).await.unwrap();
-
-        loop {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let (reader, mut writer) = stream.split();
-                    let mut reader = BufReader::new(reader);
-                    let mut line = String::new();
-
-                    loop {
-                        line.clear();
-                        match reader.read_line(&mut line).await {
-                            Ok(0) => break,
-                            Ok(_) => {
-                                let _ = writer.write_all(line.as_bytes()).await;
-                                let _ = writer.flush().await;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                });
-            }
-        }
-    });
-    wait_for_port(echo_port).await;
-    handle
-}
-
 #[tokio::test]
 #[ignore]
 async fn test_proxy_connection_reconnect() {
@@ -167,7 +133,7 @@ async fn test_proxy_connection_reconnect() {
     let mut frps = start_frps(tag, &ports, &mut _tmp)
         .await
         .expect("failed to start frps");
-    let _echo = start_echo_server(ports.echo).await;
+    let _echo = start_echo_server(ports.echo).await.expect("failed to start echo server");
     let mut frpc = start_frpc(tag, &ports, &mut _tmp)
         .await
         .expect("failed to start frpc");
@@ -232,7 +198,7 @@ async fn test_proxy_failover() {
     let mut frps = start_frps(tag, &ports, &mut _tmp)
         .await
         .expect("failed to start frps");
-    let _echo = start_echo_server(ports.echo).await;
+    let _echo = start_echo_server(ports.echo).await.expect("failed to start echo server");
     let mut frpc = start_frpc(tag, &ports, &mut _tmp)
         .await
         .expect("failed to start frpc");
@@ -312,7 +278,7 @@ async fn test_frpc_graceful_shutdown() {
     let mut frps = start_frps(tag, &ports, &mut _tmp)
         .await
         .expect("failed to start frps");
-    let _echo = start_echo_server(ports.echo).await;
+    let _echo = start_echo_server(ports.echo).await.expect("failed to start echo server");
     let mut frpc = start_frpc(tag, &ports, &mut _tmp)
         .await
         .expect("failed to start frpc");
@@ -374,7 +340,7 @@ async fn test_network_instability() {
     let mut frps = start_frps(tag, &ports, &mut _tmp)
         .await
         .expect("failed to start frps");
-    let _echo = start_echo_server(ports.echo).await;
+    let _echo = start_echo_server(ports.echo).await.expect("failed to start echo server");
     let mut frpc = start_frpc(tag, &ports, &mut _tmp)
         .await
         .expect("failed to start frpc");
