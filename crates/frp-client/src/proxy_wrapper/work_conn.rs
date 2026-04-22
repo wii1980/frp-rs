@@ -92,7 +92,7 @@ pub async fn in_udp_work_conn(
             match read_msg::<_, UdpPacket>(&mut work_reader).await {
                 Ok(udp_packet) => {
                     let content = udp_packet.content.unwrap_or_default();
-                    let remote_addr: std::net::SocketAddr = udp_packet
+                    let _remote_addr: std::net::SocketAddr = udp_packet
                         .remote_addr
                         .as_ref()
                         .and_then(|s| s.parse().ok())
@@ -104,7 +104,7 @@ pub async fn in_udp_work_conn(
                         "received UDP packet from work_conn"
                     );
 
-                    if let Err(e) = local_udp.send_to(&content, remote_addr).await {
+                    if let Err(e) = local_udp.send(&content).await {
                         tracing::error!(proxy = %proxy_name, error = %e, "failed to send to local UDP");
                         break;
                     }
