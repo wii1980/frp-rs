@@ -454,6 +454,11 @@ impl Control {
         let mut metas = std::collections::HashMap::new();
         metas.insert("local_ip".to_string(), proxy.local_ip.clone());
         metas.insert("local_port".to_string(), proxy.local_port.to_string());
+        // Forward user-supplied metadata (e.g. ws_port) into the NewProxy
+        // message so the server can read them during proxy registration.
+        for (k, v) in &proxy.metadatas {
+            metas.insert(k.clone(), v.clone());
+        }
 
         let new_proxy = msg::NewProxy {
             proxy_name: Some(proxy.name.clone()),
