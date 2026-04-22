@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Shared infrastructure for Go compatibility tests.
 //!
 //! Contains port constants, config generators, process starters, and test helpers
