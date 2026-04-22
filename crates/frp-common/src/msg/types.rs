@@ -208,13 +208,65 @@ pub struct UdpPacket {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "base64_bytes"
+        with = "base64_bytes",
+        rename = "c"
     )]
     pub content: Option<Vec<u8>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "udp_addr",
+        rename = "l"
+    )]
     pub local_addr: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "udp_addr",
+        rename = "r"
+    )]
     pub remote_addr: Option<String>,
+}
+
+mod udp_addr {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct GoUDPAddr {
+        #[serde(default, rename = "IP")]
+        #[allow(clippy::struct_field_names)]
+        ip: String,
+        #[serde(default, rename = "Port")]
+        port: u16,
+        #[serde(default, rename = "Zone")]
+        zone: String,
+    }
+
+    #[allow(clippy::ref_option)]
+    pub fn serialize<S: Serializer>(addr: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
+        match addr {
+            Some(addr_str) => {
+                let parsed: std::net::SocketAddr = addr_str.parse().map_err(|e| {
+                    serde::ser::Error::custom(format!("invalid addr {addr_str}: {e}"))
+                })?;
+                let go = GoUDPAddr {
+                    ip: parsed.ip().to_string(),
+                    port: parsed.port(),
+                    zone: String::new(),
+                };
+                s.serialize_some(&go)
+            }
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        let go: Option<GoUDPAddr> = Option::deserialize(d)?;
+        match go {
+            Some(a) if !a.ip.is_empty() => Ok(Some(format!("{}:{}", a.ip, a.port))),
+            Some(_) | None => Ok(None),
+        }
+    }
 }
 
 mod base64_bytes {
