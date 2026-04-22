@@ -1,11 +1,18 @@
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncWriteExt, AsyncReadExt};
 use tokio::net::TcpListener;
+use crate::control_manager::ControlManager;
+use crate::proxy::join;
+use crate::proxy_registry::ProxyRegistry;
 use crate::vhost;
+use frp_common::msg;
 
 pub(super) async fn run_vhost_http_listener(
     port: u16,
     http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+    cm: Arc<ControlManager>,
+    pr: Arc<ProxyRegistry>,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(format!("0.0.0.0:{port}")).await?;
 
@@ -17,8 +24,10 @@ pub(super) async fn run_vhost_http_listener(
                 tracing::debug!(peer = %peer_addr, "vhost http connection");
 
                 let routes = http_routes.clone();
+                let cm = cm.clone();
+                let pr = pr.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_vhost_http_conn(conn, routes).await {
+                    if let Err(e) = handle_vhost_http_conn(conn, routes, cm, pr).await {
                         tracing::warn!(peer = %peer_addr, error = %e, "vhost http connection closed");
                     }
                 });
@@ -33,26 +42,63 @@ pub(super) async fn run_vhost_http_listener(
 async fn handle_vhost_http_conn<S>(
     mut conn: S,
     http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+    cm: Arc<ControlManager>,
+    pr: Arc<ProxyRegistry>,
 ) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (host, buffer) = vhost::extract_host_from_http_header(&mut conn).await?;
 
-    let local_addr = {
+    let (proxy_name, _local_ip, _local_port) = {
         let routes = http_routes.read().await;
-        if let Some((local_ip, local_port)) = routes.route(&host) {
-            format!("{local_ip}:{local_port}")
+        if let Some(route) = routes.route(&host) {
+            route
         } else {
             tracing::warn!(host = %host, "no route found");
             return Ok(());
         }
     };
 
-    let mut local_conn = tokio::net::TcpStream::connect(&local_addr).await?;
-    local_conn.write_all(&buffer).await?;
+    let run_id = pr.get_proxy_run_id(&proxy_name).ok_or_else(|| {
+        anyhow::anyhow!("no run_id for proxy {proxy_name}")
+    })?;
 
-    crate::proxy::join(conn, local_conn).await?;
+    let control = cm.get(&run_id).ok_or_else(|| {
+        anyhow::anyhow!("control not found for run_id {run_id}")
+    })?;
+
+    let (work_conn_rx, request_result) = {
+        let ctrl = control.read().await;
+        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
+    };
+    request_result.map_err(|e| anyhow::anyhow!("failed to request work conn: {e}"))?;
+
+    let mut work_conn = {
+        let mut rx = work_conn_rx.lock().await;
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(conn)) => conn,
+            Ok(None) => anyhow::bail!("work conn channel closed"),
+            Err(_) => anyhow::bail!("timed out waiting for work conn"),
+        }
+    };
+
+    let start = msg::StartWorkConn {
+        proxy_name: Some(proxy_name.clone()),
+        src_addr: None,
+        dst_addr: None,
+        src_port: None,
+        dst_port: None,
+        error: None,
+    };
+    msg::write_msg(&mut work_conn, msg::TYPE_START_WORK_CONN, &start).await?;
+
+    work_conn.write_all(&buffer).await?;
+
+    tracing::debug!(proxy = %proxy_name, "bridging HTTP vhost user<->work conn");
+    if let Err(e) = join(conn, work_conn).await {
+        tracing::debug!(proxy = %proxy_name, error = %e, "HTTP vhost join ended");
+    }
 
     Ok(())
 }
@@ -63,10 +109,11 @@ pub(super) async fn run_vhost_https_listener(
     tls_cert_file: String,
     tls_key_file: String,
     tls_ca_file: String,
+    cm: Arc<ControlManager>,
+    pr: Arc<ProxyRegistry>,
 ) -> anyhow::Result<()> {
     use frp_common::transport::tls as tls_transport;
 
-    // Build TLS acceptor
     let server_config = tls_transport::new_server_tls_config(
         if tls_cert_file.is_empty() { None } else { Some(&tls_cert_file) },
         if tls_key_file.is_empty() { None } else { Some(&tls_key_file) },
@@ -86,11 +133,13 @@ pub(super) async fn run_vhost_https_listener(
 
                 let routes = http_routes.clone();
                 let acceptor = tls_acceptor.clone();
+                let cm = cm.clone();
+                let pr = pr.clone();
 
                 tokio::spawn(async move {
                     match acceptor.accept(conn).await {
                         Ok(tls_stream) => {
-                            if let Err(e) = handle_vhost_https_conn(tls_stream, routes).await {
+                            if let Err(e) = handle_vhost_https_conn(tls_stream, routes, cm, pr).await {
                                 tracing::warn!(peer = %peer_addr, error = %e, "vhost HTTPS connection closed");
                             }
                         }
@@ -110,6 +159,8 @@ pub(super) async fn run_vhost_https_listener(
 async fn handle_vhost_https_conn(
     mut tls_stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+    cm: Arc<ControlManager>,
+    pr: Arc<ProxyRegistry>,
 ) -> anyhow::Result<()> {
     let server_name = tls_stream
         .get_ref()
@@ -122,22 +173,55 @@ async fn handle_vhost_https_conn(
 
     let (host, buffer) = vhost::extract_host_from_http_header(&mut tls_stream).await?;
 
-    let local_addr = {
+    let (proxy_name, _local_ip, _local_port) = {
         let routes = http_routes.read().await;
-        if let Some((local_ip, local_port)) = routes.route(&host) {
-            format!("{local_ip}:{local_port}")
+        if let Some(route) = routes.route(&host) {
+            route
         } else {
             tracing::warn!(host = %host, sni = %server_name, "no route found for host");
             return Ok(());
         }
     };
 
-    tracing::debug!(host = %host, sni = %server_name, local_addr = %local_addr, "routing to local service");
+    let run_id = pr.get_proxy_run_id(&proxy_name).ok_or_else(|| {
+        anyhow::anyhow!("no run_id for proxy {proxy_name}")
+    })?;
 
-    let mut local_conn = tokio::net::TcpStream::connect(&local_addr).await?;
-    local_conn.write_all(&buffer).await?;
+    let control = cm.get(&run_id).ok_or_else(|| {
+        anyhow::anyhow!("control not found for run_id {run_id}")
+    })?;
 
-    crate::proxy::join(tls_stream, local_conn).await?;
+    let (work_conn_rx, request_result) = {
+        let ctrl = control.read().await;
+        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
+    };
+    request_result.map_err(|e| anyhow::anyhow!("failed to request work conn: {e}"))?;
+
+    let mut work_conn = {
+        let mut rx = work_conn_rx.lock().await;
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(conn)) => conn,
+            Ok(None) => anyhow::bail!("work conn channel closed"),
+            Err(_) => anyhow::bail!("timed out waiting for work conn"),
+        }
+    };
+
+    let start = msg::StartWorkConn {
+        proxy_name: Some(proxy_name.clone()),
+        src_addr: None,
+        dst_addr: None,
+        src_port: None,
+        dst_port: None,
+        error: None,
+    };
+    msg::write_msg(&mut work_conn, msg::TYPE_START_WORK_CONN, &start).await?;
+
+    work_conn.write_all(&buffer).await?;
+
+    tracing::debug!(proxy = %proxy_name, "bridging HTTPS vhost user<->work conn");
+    if let Err(e) = join(tls_stream, work_conn).await {
+        tracing::debug!(proxy = %proxy_name, error = %e, "HTTPS vhost join ended");
+    }
 
     Ok(())
 }
@@ -199,7 +283,7 @@ where
 
     let local_addr = {
         let routes = http_routes.read().await;
-        if let Some((ip, port)) = routes.route(&host) {
+        if let Some((_proxy_name, ip, port)) = routes.route(&host) {
             format!("{ip}:{port}")
         } else {
             tracing::warn!(host = %host, "no tcpmux route found for host");

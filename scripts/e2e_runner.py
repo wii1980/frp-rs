@@ -54,7 +54,9 @@ class TestRunner:
         if self.config.package:
             args.extend(["-p", self.config.package])
 
-        if self.config.test_name:
+        if self.config.test_file:
+            args.extend(["--test", self.config.test_file])
+        elif self.config.test_name:
             args.extend(["--test", self.config.test_name])
 
         if self.config.release:

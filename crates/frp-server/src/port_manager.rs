@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 pub struct PortManager {
-    used_ports: Mutex<HashSet<u16>>,
+    /// Maps port → reference count. A port is "in use" while its count > 0.
+    used_ports: Mutex<HashMap<u16, usize>>,
     allowed_ranges: Vec<(u16, u16)>,
 }
 
@@ -10,7 +11,7 @@ impl PortManager {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            used_ports: Mutex::new(HashSet::new()),
+            used_ports: Mutex::new(HashMap::new()),
             allowed_ranges: Vec::new(),
         }
     }
@@ -18,13 +19,13 @@ impl PortManager {
     #[must_use]
     pub fn with_allowed_ranges(ranges: Vec<(u16, u16)>) -> Self {
         Self {
-            used_ports: Mutex::new(HashSet::new()),
+            used_ports: Mutex::new(HashMap::new()),
             allowed_ranges: ranges,
         }
     }
 
     /// # Errors
-    /// Returns error if port is not in allowed ranges or already in use.
+    /// Returns error if port is not in allowed ranges.
     pub fn acquire(&self, port: u16) -> Result<(), String> {
         if !self.allowed_ranges.is_empty() {
             let allowed = self
@@ -37,16 +38,18 @@ impl PortManager {
         }
 
         let mut used = self.used_ports.lock().map_err(|e| e.to_string())?;
-        if used.contains(&port) {
-            return Err(format!("port {port} is already in use"));
-        }
-        used.insert(port);
+        *used.entry(port).or_insert(0) += 1;
         Ok(())
     }
 
     pub fn release(&self, port: u16) {
         if let Ok(mut used) = self.used_ports.lock() {
-            used.remove(&port);
+            if let Some(count) = used.get_mut(&port) {
+                *count -= 1;
+                if *count == 0 {
+                    used.remove(&port);
+                }
+            }
         }
     }
 
@@ -54,7 +57,7 @@ impl PortManager {
     pub fn is_available(&self, port: u16) -> bool {
         self.used_ports
             .lock()
-            .map(|used| !used.contains(&port))
+            .map(|used| !used.contains_key(&port))
             .unwrap_or(false)
     }
 }
@@ -73,8 +76,11 @@ mod tests {
     fn test_acquire_and_release() {
         let pm = PortManager::new();
         assert!(pm.acquire(8080).is_ok());
-        assert!(pm.acquire(8080).is_err());
+        assert!(pm.acquire(8080).is_ok());
         pm.release(8080);
+        assert!(!pm.is_available(8080));
+        pm.release(8080);
+        assert!(pm.is_available(8080));
         assert!(pm.acquire(8080).is_ok());
     }
 
@@ -92,5 +98,17 @@ mod tests {
         assert!(pm.is_available(9000));
         pm.acquire(9000).unwrap();
         assert!(!pm.is_available(9000));
+    }
+
+    #[test]
+    fn test_ref_counting() {
+        let pm = PortManager::new();
+        pm.acquire(7000).unwrap();
+        pm.acquire(7000).unwrap();
+        assert!(!pm.is_available(7000));
+        pm.release(7000);
+        assert!(!pm.is_available(7000)); // still held once
+        pm.release(7000);
+        assert!(pm.is_available(7000)); // fully released
     }
 }

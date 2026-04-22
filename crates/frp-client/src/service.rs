@@ -30,11 +30,29 @@ impl Service {
     pub fn new(cfg: ClientConfig) -> Self {
         let proxy_manager = Arc::new(RwLock::new(ProxyManager::new()));
         let visitor_manager = Arc::new(RwLock::new(VisitorManager::new()));
-        let connector = ConnectorFactory::create(&cfg.common.transport.protocol)
-            .unwrap_or_else(|e| {
-                tracing::warn!(protocol = %cfg.common.transport.protocol, error = %e, "unsupported protocol, falling back to tcp");
-                ConnectorFactory::create("tcp").expect("tcp connector should always be available")
-            });
+
+        let connector = if cfg.common.transport.tls.enable {
+            ConnectorFactory::create_tls(
+                cfg.common.server_addr.clone(),
+                None,
+                None,
+                None,
+            )
+        } else {
+            ConnectorFactory::create(&cfg.common.transport.protocol)
+                .unwrap_or_else(|e| {
+                    tracing::warn!(protocol = %cfg.common.transport.protocol, error = %e, "unsupported protocol, falling back to tcp");
+                    ConnectorFactory::create("tcp").expect("tcp connector should always be available")
+                })
+        };
+
+        let connector = if cfg.common.transport.tcp_mux {
+            let keepalive: u64 = cfg.common.transport.tcp_mux_keepalive_interval.max(1).try_into().unwrap_or(30);
+            connector.into_yamux(keepalive)
+        } else {
+            connector
+        };
+
         let mut control = Control::new(cfg.common.clone(), proxy_manager.clone(), connector);
 
         let (event_sender, event_receiver) = crate::event::channel();

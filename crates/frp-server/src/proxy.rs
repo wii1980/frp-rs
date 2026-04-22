@@ -3,9 +3,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::broadcast;
 
-use frp_common::transport::{CryptoReader, CryptoWriter, SnappyReader, SnappyWriter};
+use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter, SnappyReader, SnappyWriter};
 
 /// Bidirectional data copy between two streams.
+///
+/// Uses [`tokio::io::copy_bidirectional`] so that when one side sees EOF the
+/// opposite write half is shut down and the remaining direction can finish
+/// promptly. Avoids the `tokio::join!(copy, copy)` deadlock where both copies
+/// would otherwise wait forever if only one direction closes.
 ///
 /// # Errors
 /// Returns error if either direction fails (excluding normal EOF).
@@ -14,32 +19,37 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut a_reader, mut a_writer) = tokio::io::split(a);
-    let (mut b_reader, mut b_writer) = tokio::io::split(b);
-
-    let a_to_b = tokio::io::copy(&mut a_reader, &mut b_writer);
-    let b_to_a = tokio::io::copy(&mut b_reader, &mut a_writer);
-
-    let (a_result, b_result) = tokio::join!(a_to_b, b_to_a);
-
-    match (a_result, b_result) {
-        (Ok(_), Ok(_)) => Ok(()),
-        (Err(e), _) | (_, Err(e)) => {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                Ok(())
-            } else {
-                Err(e.into())
-            }
-        }
+    let mut a = a;
+    let mut b = b;
+    match tokio::io::copy_bidirectional(&mut a, &mut b).await {
+        Ok(_) => Ok(()),
+        Err(e) if matches!(
+            e.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::NotConnected
+        ) => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 
-/// Bidirectional data copy with optional encryption and compression.
+/// Bidirectional data copy with optional encryption and compression on one side.
+///
+/// In frp's proxy model, encryption/compression is applied **only** to the work
+/// connection side (stream B). The user connection side (stream A) remains
+/// plaintext so external users are unaware of the encryption layer.
+///
+/// Data flow:
+/// ```text
+/// user_conn (plaintext) ──► server ◄──► work_conn (encrypted/compressed) ──► client ◄──► local service (plaintext)
+/// ```
 ///
 /// # Arguments
-/// * `a` - First stream (client connection)
-/// * `b` - Second stream (local service connection)
-/// * `use_encryption` - Enable AES-256-CFB encryption
+/// * `a` - First stream (user connection — stays plaintext)
+/// * `b` - Second stream (work connection — gets encrypted/compressed)
+/// * `use_encryption` - Enable AES-128-CFB encryption (Go-compatible, PBKDF2 key derivation)
 /// * `use_compression` - Enable Snappy compression
 /// * `encryption_token` - Auth token for key derivation (required if `use_encryption` is true)
 ///
@@ -56,52 +66,42 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Send,
     B: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    // Stream A (user connection) stays plaintext — no wrapping.
     let (a_reader, a_writer) = tokio::io::split(a);
+    let mut a_joined = tokio::io::join(a_reader, a_writer);
+
+    // Stream B (work connection) gets encryption/compression wrappers.
     let (b_reader, b_writer) = tokio::io::split(b);
+    let mut b_reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(b_reader);
+    let mut b_writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(b_writer);
 
-    let wrap = |reader: Box<dyn AsyncRead + Unpin + Send>, writer: Box<dyn AsyncWrite + Unpin + Send>| {
-        let mut reader = reader;
-        let mut writer = writer;
-
-        if use_encryption {
-            if let Some(token) = encryption_token {
-                reader = Box::new(CryptoReader::from_token(reader, token));
-                writer = Box::new(CryptoWriter::from_token(writer, token));
-            } else {
-                tracing::warn!("encryption enabled but no token provided, skipping");
-            }
+    if use_encryption {
+        if let Some(token) = encryption_token {
+            b_reader = Box::new(GoCompatCryptoReader::new(b_reader, token));
+            b_writer = Box::new(GoCompatCryptoWriter::new(b_writer, token));
+        } else {
+            tracing::warn!("encryption enabled but no token provided, skipping");
         }
+    }
 
-        if use_compression {
-            reader = Box::new(SnappyReader::new(reader));
-            writer = Box::new(SnappyWriter::new(writer));
-        }
+    if use_compression {
+        b_reader = Box::new(SnappyReader::new(b_reader));
+        b_writer = Box::new(SnappyWriter::new(b_writer));
+    }
 
-        (reader, writer)
-    };
+    let mut b_joined = tokio::io::join(b_reader, b_writer);
 
-    let a_reader_boxed: Box<dyn AsyncRead + Unpin + Send> = Box::new(a_reader);
-    let a_writer_boxed: Box<dyn AsyncWrite + Unpin + Send> = Box::new(a_writer);
-    let (mut a_reader, mut a_writer) = wrap(a_reader_boxed, a_writer_boxed);
-
-    let b_reader_boxed: Box<dyn AsyncRead + Unpin + Send> = Box::new(b_reader);
-    let b_writer_boxed: Box<dyn AsyncWrite + Unpin + Send> = Box::new(b_writer);
-    let (mut b_reader, mut b_writer) = wrap(b_reader_boxed, b_writer_boxed);
-
-    let a_to_b = tokio::io::copy(&mut a_reader, &mut b_writer);
-    let b_to_a = tokio::io::copy(&mut b_reader, &mut a_writer);
-
-    let (a_result, b_result) = tokio::join!(a_to_b, b_to_a);
-
-    match (a_result, b_result) {
-        (Ok(_), Ok(_)) => Ok(()),
-        (Err(e), _) | (_, Err(e)) => {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                Ok(())
-            } else {
-                Err(e.into())
-            }
-        }
+    match tokio::io::copy_bidirectional(&mut a_joined, &mut b_joined).await {
+        Ok(_) => Ok(()),
+        Err(e) if matches!(
+            e.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::NotConnected
+        ) => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 

@@ -129,66 +129,109 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CryptoWriter<W> {
 
 use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 
+/// AES-128 CFB-128 encryptor matching Go's `crypto/cipher.NewCFBEncrypter`.
+///
+/// Preserves keystream state across calls (critical for callers that write
+/// sub-block amounts like message headers).
 struct CfbEncryptor {
     cipher: aes::Aes128,
-    shift_reg: [u8; 16],
+    /// Current keystream block (encrypted shift register).
+    keystream: [u8; 16],
+    /// Next shift register (filled with ciphertext as bytes are produced).
+    next_reg: [u8; 16],
+    /// How many bytes of `keystream` have been consumed (0..=16).
+    out_used: usize,
 }
 
 impl CfbEncryptor {
     fn new(key: &[u8; 16], iv: &[u8; 16]) -> Self {
         let cipher = aes::Aes128::new_from_slice(key).expect("invalid key");
-        let mut shift_reg = [0u8; 16];
-        shift_reg.copy_from_slice(iv);
-        Self { cipher, shift_reg }
+        let mut next_reg = [0u8; 16];
+        next_reg.copy_from_slice(iv);
+        Self {
+            cipher,
+            keystream: [0u8; 16],
+            next_reg,
+            out_used: 16, // force refill on first use
+        }
     }
 
     fn encrypt(&mut self, buf: &mut [u8]) {
-        for chunk in buf.chunks_mut(16) {
-            let mut enc_block = GenericArray::clone_from_slice(&self.shift_reg);
-            self.cipher.encrypt_block(&mut enc_block);
-            for (i, b) in chunk.iter_mut().enumerate() {
-                *b ^= enc_block[i];
-                self.shift_reg[i] = *b;
+        let mut i = 0;
+        while i < buf.len() {
+            if self.out_used == 16 {
+                let mut block = GenericArray::clone_from_slice(&self.next_reg);
+                self.cipher.encrypt_block(&mut block);
+                self.keystream.copy_from_slice(&block);
+                self.out_used = 0;
             }
+            let n = std::cmp::min(buf.len() - i, 16 - self.out_used);
+            for j in 0..n {
+                buf[i + j] ^= self.keystream[self.out_used + j];
+                self.next_reg[self.out_used + j] = buf[i + j];
+            }
+            self.out_used += n;
+            i += n;
         }
     }
 }
 
+/// AES-128 CFB-128 decryptor matching Go's `crypto/cipher.NewCFBDecrypter`.
 struct CfbDecryptor {
     cipher: aes::Aes128,
-    shift_reg: [u8; 16],
+    keystream: [u8; 16],
+    next_reg: [u8; 16],
+    out_used: usize,
 }
 
 impl CfbDecryptor {
     fn new(key: &[u8; 16], iv: &[u8; 16]) -> Self {
         let cipher = aes::Aes128::new_from_slice(key).expect("invalid key");
-        let mut shift_reg = [0u8; 16];
-        shift_reg.copy_from_slice(iv);
-        Self { cipher, shift_reg }
+        let mut next_reg = [0u8; 16];
+        next_reg.copy_from_slice(iv);
+        Self {
+            cipher,
+            keystream: [0u8; 16],
+            next_reg,
+            out_used: 16,
+        }
     }
 
     fn decrypt(&mut self, buf: &mut [u8]) {
-        for chunk in buf.chunks_mut(16) {
-            let mut enc_block = GenericArray::clone_from_slice(&self.shift_reg);
-            self.cipher.encrypt_block(&mut enc_block);
-            for (i, b) in chunk.iter_mut().enumerate() {
-                let ct = *b;
-                *b ^= enc_block[i];
-                self.shift_reg[i] = ct;
+        let mut i = 0;
+        while i < buf.len() {
+            if self.out_used == 16 {
+                let mut block = GenericArray::clone_from_slice(&self.next_reg);
+                self.cipher.encrypt_block(&mut block);
+                self.keystream.copy_from_slice(&block);
+                self.out_used = 0;
             }
+            let n = std::cmp::min(buf.len() - i, 16 - self.out_used);
+            for j in 0..n {
+                let ct = buf[i + j];
+                self.next_reg[self.out_used + j] = ct;
+                buf[i + j] = ct ^ self.keystream[self.out_used + j];
+            }
+            self.out_used += n;
+            i += n;
         }
     }
 }
 
 const GO_KEY_LEN: usize = 16;
 
-/// PBKDF2-HMAC-SHA1 with salt=b"crypto", iterations=64, `key_length=16` (Go golib/crypto compatible).
+/// PBKDF2-HMAC-SHA1 with salt=b"frp", iterations=64, `key_length=16`.
+///
+/// NOTE: golib's `crypto.DefaultSalt` is `"crypto"`, but both Go frp's client and
+/// server explicitly override it to `"frp"` at startup (see
+/// `frp-go/{client,server}/service.go`). So for Go-frp interop we must use
+/// salt=b"frp".
 fn derive_go_key(token: &str) -> [u8; GO_KEY_LEN] {
     use hmac::Hmac;
     use pbkdf2::pbkdf2;
     use sha1::Sha1;
 
-    let salt = b"crypto";
+    let salt = b"frp";
     let mut key = [0u8; GO_KEY_LEN];
     let _ = pbkdf2::<Hmac<Sha1>>(token.as_bytes(), salt, 64, &mut key);
     key
@@ -390,6 +433,14 @@ mod tests {
         // Key derivation should be deterministic
         let key2 = derive_go_key("test_token");
         assert_eq!(key, key2);
+
+        // Cross-checked against Go pbkdf2.Key([]byte(""), []byte("frp"), 64, 16, sha1.New).
+        // NOTE: Go frp overrides golib's crypto.DefaultSalt to "frp" at startup.
+        let empty_key = derive_go_key("");
+        let expected: [u8; 16] = [
+            0xcd, 0xc9, 0xdc, 0x4c, 0x47, 0x2c, 0x37, 0x33, 0x12, 0x81, 0xdf, 0x4c, 0x23, 0x2a, 0x84, 0x07,
+        ];
+        assert_eq!(empty_key, expected);
     }
 
     #[tokio::test]
@@ -441,6 +492,35 @@ mod tests {
         let mut dec = CfbDecryptor::new(&key, &iv);
         dec.decrypt(&mut buf);
         assert_eq!(&buf[..], &plaintext[..]);
+    }
+
+    #[test]
+    fn test_cfb_partial_block_vs_go() {
+        // Cross-verified against Go's `crypto/cipher.NewCFBEncrypter` with the
+        // same token/IV; write sequence mimics write_msg (1 + 8 + N bytes).
+        let key = derive_go_key("test_token_12345");
+        let expected_key: [u8; 16] = [
+            0x53, 0x4f, 0xfc, 0x16, 0xcc, 0xa2, 0xe8, 0x87, 0x3e, 0x68, 0xb1, 0xed, 0x3e, 0x81, 0x5c, 0x20,
+        ];
+        assert_eq!(key, expected_key);
+
+        let iv = [0x44, 0x96, 0x68, 0x94, 0x77, 0x5b, 0x0b, 0x7d, 0xf6, 0x41, 0x5e, 0x9d, 0x7e, 0x6a, 0xb1, 0x76];
+        let mut enc = CfbEncryptor::new(&key, &iv);
+
+        let mut b1 = [0x32u8];
+        enc.encrypt(&mut b1);
+        assert_eq!(b1, [0x5b]);
+
+        let mut b2 = [0u8, 0, 0, 0, 0, 0, 0, 55];
+        enc.encrypt(&mut b2);
+        assert_eq!(b2, [0xc4, 0xe1, 0xbb, 0xee, 0x03, 0x3a, 0x7c, 0x18]);
+
+        let mut b3 = b"hello world".to_vec();
+        enc.encrypt(&mut b3);
+        assert_eq!(
+            b3,
+            [0x6b, 0x60, 0xc4, 0x25, 0x9f, 0x30, 0x60, 0xb4, 0x27, 0x06, 0x78]
+        );
     }
 
     #[tokio::test]

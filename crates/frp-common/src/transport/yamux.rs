@@ -1,5 +1,6 @@
 use anyhow::Result;
 use futures_util::stream::StreamExt;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_yamux::{Config, Session, StreamHandle};
 
 pub type YamuxStream = StreamHandle;
@@ -9,27 +10,27 @@ pub fn new_config() -> Config {
     Config::default()
 }
 
-pub struct YamuxSession {
+pub struct YamuxSession<T> {
     control: tokio_yamux::Control,
-    session: Session<tokio::io::DuplexStream>,
+    session: Session<T>,
 }
 
-impl YamuxSession {
+impl<T: AsyncRead + AsyncWrite + Unpin> YamuxSession<T> {
     pub fn control(&mut self) -> &mut tokio_yamux::Control {
         &mut self.control
     }
 
     #[must_use]
-    pub fn into_session(self) -> Session<tokio::io::DuplexStream> {
+    pub fn into_session(self) -> Session<T> {
         self.session
     }
 }
 
 #[must_use]
-pub fn new_client_session(
-    stream: tokio::io::DuplexStream,
+pub fn new_client_session<T: AsyncRead + AsyncWrite + Unpin>(
+    stream: T,
     config: Option<Config>,
-) -> YamuxSession {
+) -> YamuxSession<T> {
     let config = config.unwrap_or_default();
     let session = Session::new_client(stream, config);
     let control = session.control();
@@ -37,10 +38,10 @@ pub fn new_client_session(
 }
 
 #[must_use]
-pub fn new_server_session(
-    stream: tokio::io::DuplexStream,
+pub fn new_server_session<T: AsyncRead + AsyncWrite + Unpin>(
+    stream: T,
     config: Option<Config>,
-) -> YamuxSession {
+) -> YamuxSession<T> {
     let config = config.unwrap_or_default();
     let session = Session::new_server(stream, config);
     let control = session.control();
@@ -51,7 +52,9 @@ pub fn new_server_session(
 ///
 /// # Errors
 /// Returns error if the yamux session fails to open a stream.
-pub async fn open_stream(session: &mut YamuxSession) -> Result<YamuxStream> {
+pub async fn open_stream<T: AsyncRead + AsyncWrite + Unpin>(
+    session: &mut YamuxSession<T>,
+) -> Result<YamuxStream> {
     session
         .control
         .open_stream()
@@ -63,7 +66,9 @@ pub async fn open_stream(session: &mut YamuxSession) -> Result<YamuxStream> {
 ///
 /// # Errors
 /// Returns error if the yamux session is closed or stream fails.
-pub async fn accept_stream(session: &mut YamuxSession) -> Result<YamuxStream> {
+pub async fn accept_stream<T: AsyncRead + AsyncWrite + Unpin>(
+    session: &mut YamuxSession<T>,
+) -> Result<YamuxStream> {
     let stream = session
         .session
         .next()

@@ -19,6 +19,7 @@ pub struct Service {
     proxy_registry: Arc<ProxyRegistry>,
     nat_hole: Arc<NatHoleCoordinator>,
     shutdown_tx: broadcast::Sender<()>,
+    tls_acceptor: Option<Arc<tokio_rustls::TlsAcceptor>>,
 }
 
 impl Service {
@@ -33,6 +34,8 @@ impl Service {
 
         let (shutdown_tx, _) = broadcast::channel(1);
 
+        let tls_acceptor = Self::build_tls_acceptor(&cfg);
+
         Self {
             cfg,
             control_manager: Arc::new(ControlManager::new()),
@@ -40,6 +43,57 @@ impl Service {
             proxy_registry: Arc::new(ProxyRegistry::new()),
             nat_hole: Arc::new(NatHoleCoordinator::new()),
             shutdown_tx,
+            tls_acceptor,
+        }
+    }
+
+    fn build_tls_acceptor(cfg: &ServerConfig) -> Option<Arc<tokio_rustls::TlsAcceptor>> {
+        if !cfg.transport.tls.force && cfg.transport.tls.inner.cert_file.is_empty() {
+            return None;
+        }
+
+        let cert_path = if cfg.transport.tls.inner.cert_file.is_empty() { None } else { Some(cfg.transport.tls.inner.cert_file.as_str()) };
+        let key_path = if cfg.transport.tls.inner.key_file.is_empty() { None } else { Some(cfg.transport.tls.inner.key_file.as_str()) };
+        let ca_path = if cfg.transport.tls.inner.trusted_ca_file.is_empty() { None } else { Some(cfg.transport.tls.inner.trusted_ca_file.as_str()) };
+
+        match frp_common::transport::tls::new_server_tls_config(cert_path, key_path, ca_path) {
+            Ok(server_config) => {
+                tracing::info!("TLS acceptor created for main bind port");
+                Some(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(server_config))))
+            }
+            Err(_) if cfg.transport.tls.force => {
+                // tls.force=true but no cert/key configured — generate self-signed
+                match frp_common::transport::tls::new_random_self_signed_cert() {
+                    Ok((cert_der, key_der)) => {
+                        tracing::info!("using auto-generated self-signed TLS certificate");
+                        let cert = rustls::pki_types::CertificateDer::from(cert_der);
+                        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+                            rustls::pki_types::PrivatePkcs8KeyDer::from(key_der),
+                        );
+
+                        match rustls::ServerConfig::builder()
+                            .with_no_client_auth()
+                            .with_single_cert(vec![cert], key)
+                        {
+                            Ok(server_config) => {
+                                Some(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(server_config))))
+                            }
+                            Err(e) => {
+                                tracing::error!(error = %e, "invalid self-signed cert/key");
+                                None
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "failed to generate self-signed TLS cert");
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to create TLS config from files");
+                None
+            }
         }
     }
 
@@ -100,22 +154,36 @@ impl Service {
                             let pm = self.port_manager.clone();
                             let pr = self.proxy_registry.clone();
                             let nat_hole = self.nat_hole.clone();
+                            let tls_acceptor = self.tls_acceptor.clone();
                             let auth_method = self.cfg.auth.method.clone();
                             let additional_scopes = self.cfg.auth.additional_scopes.clone();
                             let token = self.cfg.auth.token.clone();
                             let disable_custom_tls_first_byte = self.cfg.transport.tls.disable_custom_tls_first_byte;
                             let vhost_http_port = self.cfg.vhost_http_port;
                             let vhost_https_port = self.cfg.vhost_https_port;
+                            let tcp_mux = self.cfg.transport.tcp_mux;
                             let mut conn_shutdown_rx = self.shutdown_tx.subscribe();
 
                             tokio::spawn(async move {
                                 let verifier: Arc<dyn auth::Verifier + Send + Sync> = match auth_method {
-                                    AuthMethod::Token => Arc::new(auth::TokenAuth::new(additional_scopes, token)),
+                                    AuthMethod::Token => Arc::new(auth::TokenAuth::new(additional_scopes, token.clone())),
                                     AuthMethod::Oidc => Arc::new(auth::AlwaysPass),
                                 };
 
                                 tokio::select! {
-                                    result = handler::handle_control_connection(stream, cm, pm, pr, verifier, disable_custom_tls_first_byte, nat_hole, vhost_http_port, vhost_https_port) => {
+                                    result = async {
+                                        if tcp_mux {
+                                            handler::handle_muxed_connection(
+                                                stream, cm, pm, pr, verifier, disable_custom_tls_first_byte,
+                                                nat_hole, vhost_http_port, vhost_https_port, token, tls_acceptor,
+                                            ).await
+                                        } else {
+                                            handler::handle_control_connection(
+                                                stream, cm, pm, pr, verifier, disable_custom_tls_first_byte,
+                                                nat_hole, vhost_http_port, vhost_https_port, token, tls_acceptor,
+                                            ).await
+                                        }
+                                    } => {
                                         if let Err(e) = result {
                                             tracing::warn!(error = %e, "control connection closed");
                                         }
@@ -146,9 +214,11 @@ impl Service {
         if self.cfg.vhost_http_port > 0 {
             let http_routes = self.proxy_registry.get_http_routes();
             let port = self.cfg.vhost_http_port;
+            let cm = self.control_manager.clone();
+            let pr = self.proxy_registry.clone();
 
             tokio::spawn(async move {
-                if let Err(e) = vhost_listener::run_vhost_http_listener(port, http_routes).await {
+                if let Err(e) = vhost_listener::run_vhost_http_listener(port, http_routes, cm, pr).await {
                     tracing::error!(port = port, error = %e, "vhost http listener error");
                 }
             });
@@ -164,9 +234,11 @@ impl Service {
             let tls_cert_file = self.cfg.transport.tls.inner.cert_file.clone();
             let tls_key_file = self.cfg.transport.tls.inner.key_file.clone();
             let tls_ca_file = self.cfg.transport.tls.inner.trusted_ca_file.clone();
+            let cm = self.control_manager.clone();
+            let pr = self.proxy_registry.clone();
 
             tokio::spawn(async move {
-                if let Err(e) = vhost_listener::run_vhost_https_listener(port, http_routes, tls_cert_file, tls_key_file, tls_ca_file).await {
+                if let Err(e) = vhost_listener::run_vhost_https_listener(port, http_routes, tls_cert_file, tls_key_file, tls_ca_file, cm, pr).await {
                     tracing::error!(port = port, error = %e, "vhost https listener error");
                 }
             });

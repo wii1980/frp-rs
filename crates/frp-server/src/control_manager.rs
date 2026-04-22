@@ -71,7 +71,7 @@ mod tests {
     fn test_control_manager_add_and_get() {
         let mgr = ControlManager::new();
         let login = make_login("run-001");
-        let control = Control::new(login);
+        let control = Control::new_for_tests(login);
 
         mgr.add(control);
         assert_eq!(mgr.count(), 1);
@@ -87,8 +87,8 @@ mod tests {
     #[test]
     fn test_control_manager_del() {
         let mgr = ControlManager::new();
-        mgr.add(Control::new(make_login("run-001")));
-        mgr.add(Control::new(make_login("run-002")));
+        mgr.add(Control::new_for_tests(make_login("run-001")));
+        mgr.add(Control::new_for_tests(make_login("run-002")));
         assert_eq!(mgr.count(), 2);
 
         mgr.del("run-001");
@@ -107,9 +107,9 @@ mod tests {
     #[test]
     fn test_control_manager_get_all() {
         let mgr = ControlManager::new();
-        mgr.add(Control::new(make_login("run-001")));
-        mgr.add(Control::new(make_login("run-002")));
-        mgr.add(Control::new(make_login("run-003")));
+        mgr.add(Control::new_for_tests(make_login("run-001")));
+        mgr.add(Control::new_for_tests(make_login("run-002")));
+        mgr.add(Control::new_for_tests(make_login("run-003")));
 
         let all = mgr.get_all();
         assert_eq!(all.len(), 3);
@@ -118,8 +118,8 @@ mod tests {
     #[test]
     fn test_control_manager_overwrite() {
         let mgr = ControlManager::new();
-        mgr.add(Control::new(make_login("run-001")));
-        mgr.add(Control::new(make_login("run-001")));
+        mgr.add(Control::new_for_tests(make_login("run-001")));
+        mgr.add(Control::new_for_tests(make_login("run-001")));
         assert_eq!(mgr.count(), 1);
     }
 }

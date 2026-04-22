@@ -7,6 +7,7 @@ use frp_common::config::common::AuthMethod;
 use frp_common::msg;
 use frp_common::transport::Connector;
 use frp_common::transport::connector::AsyncStream;
+use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter};
 use crate::event::{Event, EventSender};
 use crate::proxy_manager::ProxyManager;
 use crate::proxy_wrapper::ProxyWrapper;
@@ -133,7 +134,7 @@ impl Control {
                 result = msg::read_raw(reader) => {
                     match result {
                         Ok((msg_type, payload)) => {
-                            if let Err(e) = self.handle_message(msg_type, &payload, writer).await {
+                            if let Err(e) = self.handle_message(msg_type, &payload, writer) {
                                 tracing::error!(error = %e, "message handling error");
                                 return Err(e);
                             }
@@ -209,12 +210,19 @@ impl Control {
 
     async fn login_and_run(&mut self) -> anyhow::Result<()> {
         let stream = self.connect_to_server().await?;
-        let (reader, writer) = tokio::io::split(stream);
-        let mut reader = tokio::io::BufReader::new(reader);
-        let mut writer = tokio::io::BufWriter::new(writer);
+        // Use raw split halves during login so no bytes are buffered past the
+        // LoginResp; after login we wrap the streams with Go-compatible crypto.
+        let (mut reader, mut writer) = tokio::io::split(stream);
 
         self.login_with_writer(&mut writer, &mut reader).await?;
         self.emit_event(Event::connection_restored());
+
+        // Go frps switches the control connection to AES-128-CFB right after
+        // sending LoginResp (for non-ssh-tunnel clients, which is our case).
+        // Mirror that behavior here so subsequent messages are encrypted.
+        let token = self.config.auth.token.clone();
+        let mut reader = GoCompatCryptoReader::new(reader, &token);
+        let mut writer = GoCompatCryptoWriter::new(writer, &token);
 
         let proxy_manager = self.proxy_manager.read().await;
         for proxy in proxy_manager.list() {
@@ -228,8 +236,8 @@ impl Control {
     /// Login using existing writer (single connection for Login + `NewProxy`)
     async fn login_with_writer(
         &mut self,
-        writer: &mut tokio::io::BufWriter<impl tokio::io::AsyncWrite + Unpin>,
-        reader: &mut tokio::io::BufReader<impl tokio::io::AsyncRead + Unpin>,
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        reader: &mut (impl tokio::io::AsyncRead + Unpin),
     ) -> anyhow::Result<()> {
         let mut login = msg::Login {
             version: Some("0.1.0".into()),
@@ -260,11 +268,12 @@ impl Control {
             anyhow::bail!("login failed: {err}");
         }
 
+        self.run_id = resp.run_id.unwrap_or_default();
         tracing::info!(run_id = %self.run_id, "login successful");
         Ok(())
     }
 
-    async fn handle_message(
+    fn handle_message(
         &self,
         msg_type: u8,
         payload: &[u8],
@@ -298,7 +307,19 @@ impl Control {
             }
             msg::TYPE_REQ_WORK_CONN => {
                 tracing::debug!("work connection requested");
-                self.initiate_work_conn().await?;
+                let connector = self.connector.clone();
+                let server_addr = format!("{}:{}", self.config.server_addr, self.config.server_port);
+                let run_id = self.run_id.clone();
+                let setter = self.setter.clone();
+                let proxy_manager = self.proxy_manager.clone();
+                let auth_token = self.config.auth.token.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = run_initiate_work_conn(
+                        &connector, &server_addr, &run_id, &setter, &proxy_manager, &auth_token,
+                    ).await {
+                        tracing::warn!(error = %e, "work conn failed");
+                    }
+                });
             }
             msg::TYPE_CLOSE_PROXY => {
                 let close: msg::CloseProxy = serde_json::from_slice(payload)?;
@@ -313,56 +334,74 @@ impl Control {
         }
         Ok(())
     }
+}
 
-    async fn initiate_work_conn(&self) -> anyhow::Result<()> {
-        tracing::info!("initiating work connection");
+async fn run_initiate_work_conn(
+    connector: &Connector,
+    server_addr: &str,
+    run_id: &str,
+    setter: &Arc<dyn auth::Setter + Send + Sync>,
+    proxy_manager: &Arc<RwLock<ProxyManager>>,
+    auth_token: &str,
+) -> anyhow::Result<()> {
+    tracing::info!("initiating work connection");
 
-        let stream = self.connect_to_server().await?;
+    let stream = connector.connect(server_addr).await?;
 
-        let (mut reader, mut writer) = tokio::io::split(stream);
+    let (mut reader, mut writer) = tokio::io::split(stream);
 
-        let mut new_work_conn = msg::NewWorkConn {
-            run_id: Some(self.run_id.clone()),
-            privilege_key: None,
-            timestamp: Some(chrono::Utc::now().timestamp()),
-        };
+    let mut new_work_conn = msg::NewWorkConn {
+        run_id: Some(run_id.to_string()),
+        privilege_key: None,
+        timestamp: Some(chrono::Utc::now().timestamp()),
+    };
 
-        self.setter
-            .set_new_work_conn(&mut new_work_conn)
-            .map_err(|e| anyhow::anyhow!(e))?;
+    setter
+        .set_new_work_conn(&mut new_work_conn)
+        .map_err(|e| anyhow::anyhow!(e))?;
 
-        msg::write_msg(&mut writer, msg::TYPE_NEW_WORK_CONN, &new_work_conn).await?;
+    msg::write_msg(&mut writer, msg::TYPE_NEW_WORK_CONN, &new_work_conn).await?;
 
-        let (msg_type, payload) = msg::read_raw(&mut reader).await?;
-        if msg_type != msg::TYPE_START_WORK_CONN {
-            anyhow::bail!("expected StartWorkConn, got type {msg_type:#x}");
-        }
+    let (msg_type, payload) = msg::read_raw(&mut reader).await?;
+    if msg_type != msg::TYPE_START_WORK_CONN {
+        anyhow::bail!("expected StartWorkConn, got type {msg_type:#x}");
+    }
 
-        let start_work_conn: msg::StartWorkConn = serde_json::from_slice(&payload)?;
-        if let Some(err) = start_work_conn.error {
-            anyhow::bail!("work connection rejected: {err}");
-        }
+    let start_work_conn: msg::StartWorkConn = serde_json::from_slice(&payload)?;
+    if let Some(err) = start_work_conn.error {
+        anyhow::bail!("work connection rejected: {err}");
+    }
 
-        let proxy_name = start_work_conn.proxy_name.clone()
-            .ok_or_else(|| anyhow::anyhow!("missing proxy name in StartWorkConn"))?;
+    let proxy_name = start_work_conn.proxy_name.clone()
+        .ok_or_else(|| anyhow::anyhow!("missing proxy name in StartWorkConn"))?;
 
-        tracing::info!(proxy = %proxy_name, "work connection established");
+    tracing::info!(proxy = %proxy_name, "work connection established");
 
-        let proxy_manager = self.proxy_manager.read().await;
-        let proxy_config = proxy_manager.get(&proxy_name)
-            .ok_or_else(|| anyhow::anyhow!("proxy not found: {proxy_name}"))?
-            .clone();
-        drop(proxy_manager);
+    let pm = proxy_manager.read().await;
+    let proxy_config = pm.get(&proxy_name)
+        .ok_or_else(|| anyhow::anyhow!("proxy not found: {proxy_name}"))?
+        .clone();
+    drop(pm);
 
-        let use_encryption = proxy_config.transport.use_encryption;
-        let use_compression = proxy_config.transport.use_compression;
-        let encryption_token = if use_encryption {
-            Some(self.config.auth.token.as_str())
-        } else {
-            None
-        };
+    let use_encryption = proxy_config.transport.use_encryption;
+    let use_compression = proxy_config.transport.use_compression;
+    let encryption_token = if use_encryption {
+        Some(auth_token)
+    } else {
+        None
+    };
 
-        let wrapper = ProxyWrapper::new(proxy_config);
+    let wrapper = ProxyWrapper::new(proxy_config.clone());
+    let proxy_type = proxy_config.r#type.clone();
+
+    if proxy_type == "udp" || proxy_type == "sudp" {
+        let stream = reader.unsplit(writer);
+        crate::proxy_wrapper::in_udp_work_conn(
+            stream,
+            start_work_conn,
+            &wrapper,
+        ).await?;
+    } else {
         let local_addr = wrapper.local_addr();
 
         tracing::info!(proxy = %proxy_name, local = %local_addr, "connecting to local service");
@@ -397,10 +436,12 @@ impl Control {
                 return Err(e);
             }
         }
-
-        Ok(())
     }
 
+    Ok(())
+}
+
+impl Control {
     /// Send `NewProxy` to server.
     ///
     /// # Errors
@@ -424,6 +465,17 @@ impl Control {
             subdomain: Some(proxy.domain.subdomain.clone()),
             metas: Some(metas),
             multiplexer: if proxy.multiplexer.is_empty() { None } else { Some(proxy.multiplexer.clone()) },
+            sk: if proxy.secret_key.is_empty() { None } else { Some(proxy.secret_key.clone()) },
+            group: if proxy.load_balancer.group.is_empty() {
+                None
+            } else {
+                Some(proxy.load_balancer.group.clone())
+            },
+            group_key: if proxy.load_balancer.group_key.is_empty() {
+                None
+            } else {
+                Some(proxy.load_balancer.group_key.clone())
+            },
             ..Default::default()
         };
 
@@ -527,7 +579,6 @@ mod tests {
         let mut writer = Vec::new();
         control
             .handle_message(msg::TYPE_PONG, &payload, &mut writer)
-            .await
             .unwrap();
     }
 
@@ -545,7 +596,6 @@ mod tests {
         let mut writer = Vec::new();
         control
             .handle_message(msg::TYPE_NEW_PROXY_RESP, &payload, &mut writer)
-            .await
             .unwrap();
     }
 
@@ -563,7 +613,6 @@ mod tests {
         let mut writer = Vec::new();
         control
             .handle_message(msg::TYPE_NEW_PROXY_RESP, &payload, &mut writer)
-            .await
             .unwrap();
     }
 
@@ -579,7 +628,6 @@ mod tests {
         let mut writer = Vec::new();
         control
             .handle_message(msg::TYPE_CLOSE_PROXY, &payload, &mut writer)
-            .await
             .unwrap();
     }
 
