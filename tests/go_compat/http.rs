@@ -57,9 +57,9 @@ async fn test_http_proxy_go_server_rust_client() {
     let mut frps = start_go_server_with_vhost(&ports, ports.proxy_port, None)
         .await
         .expect("failed to start Go frps with vhost");
-    let echo_handle = start_echo_server(ports.echo_port)
+    let echo_handle = start_http_echo_server(ports.echo_port)
         .await
-        .expect("failed to start echo server");
+        .expect("failed to start HTTP echo server");
     let mut frpc = start_rust_client_http(&ports, "test-http", custom_domain, None)
         .await
         .expect("failed to start Rust frpc");
