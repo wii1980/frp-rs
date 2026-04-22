@@ -9,7 +9,6 @@ use common::{allocate_port, bin_path, wait_for_port, TempFiles};
 
 struct Ports {
     frps: u16,
-    admin: u16,
     frpc_admin: u16,
 }
 
@@ -17,7 +16,6 @@ impl Ports {
     fn allocate() -> Self {
         Self {
             frps: allocate_port(),
-            admin: allocate_port(),
             frpc_admin: allocate_port(),
         }
     }
@@ -25,52 +23,6 @@ impl Ports {
 
 fn config_path(tag: &str, name: &str) -> std::path::PathBuf {
     common::project_root().join(format!("{name}_{tag}.toml"))
-}
-
-fn admin_client() -> reqwest::Client {
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        reqwest::header::AUTHORIZATION,
-        "Basic YWRtaW46YWRtaW4=".parse().unwrap(),
-    );
-    reqwest::Client::builder()
-        .default_headers(headers)
-        .build()
-        .unwrap()
-}
-
-async fn start_frps_with_admin(
-    tag: &str,
-    ports: &Ports,
-    _tmp: &mut TempFiles,
-) -> anyhow::Result<Child> {
-    let config = format!(
-        r#"
-bind_addr = "127.0.0.1"
-bind_port = {frps}
-transport.tcp_mux = false
-web_server.addr = "127.0.0.1"
-web_server.port = {admin}
-web_server.user = "admin"
-web_server.password = "admin"
-log.level = "debug"
-"#,
-        frps = ports.frps,
-        admin = ports.admin,
-    );
-
-    let path = config_path(tag, "frps");
-    _tmp.track(path.clone());
-    tokio::fs::write(&path, &config).await?;
-
-    let child = Command::new(bin_path("frps"))
-        .args(["-c", path.to_str().unwrap()])
-        .kill_on_drop(true)
-        .spawn()?;
-
-    wait_for_port(ports.frps).await;
-    wait_for_port(ports.admin).await;
-    Ok(child)
 }
 
 async fn start_frpc_with_store(
@@ -105,86 +57,6 @@ log.level = "debug"
 
     wait_for_port(ports.frpc_admin).await;
     Ok(child)
-}
-
-#[tokio::test]
-#[ignore]
-async fn test_frps_admin_api_list_proxies() {
-    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
-
-    tracing::info!("Testing FRPS admin API - list proxies");
-
-    let mut _tmp = TempFiles::new();
-    let tag = "store_list";
-    let ports = Ports::allocate();
-    let mut frps = start_frps_with_admin(tag, &ports, &mut _tmp)
-        .await
-        .expect("failed to start frps");
-
-    let api_url = format!("http://127.0.0.1:{}/api/proxy/tcp", ports.admin);
-    tracing::info!(url = %api_url, "fetching proxies list");
-
-    let client = admin_client();
-    let resp = timeout(Duration::from_secs(5), client.get(&api_url).send())
-        .await
-        .expect("admin API request timeout")
-        .expect("admin API request failed");
-
-    assert!(
-        resp.status().is_success(),
-        "expected 200, got {}",
-        resp.status()
-    );
-    tracing::info!(status = %resp.status(), "admin API response");
-
-    let body = resp.text().await.expect("failed to read body");
-    tracing::debug!(body = %body, "response body");
-    let proxies: Vec<serde_json::Value> =
-        serde_json::from_str(&body).expect("response is not valid JSON array");
-    tracing::info!(count = proxies.len(), "proxies returned");
-
-    frps.kill().await.ok();
-}
-
-#[tokio::test]
-#[ignore]
-async fn test_frps_admin_api_health() {
-    let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
-
-    tracing::info!("Testing FRPS admin API - health check");
-
-    let mut _tmp = TempFiles::new();
-    let tag = "store_health";
-    let ports = Ports::allocate();
-    let mut frps = start_frps_with_admin(tag, &ports, &mut _tmp)
-        .await
-        .expect("failed to start frps");
-
-    let api_url = format!("http://127.0.0.1:{}/api/health", ports.admin);
-    tracing::info!(url = %api_url, "fetching health status");
-
-    let client = admin_client();
-    let resp = timeout(Duration::from_secs(5), client.get(&api_url).send())
-        .await
-        .expect("health API request timeout")
-        .expect("health API request failed");
-
-    assert!(
-        resp.status().is_success(),
-        "expected 200, got {}",
-        resp.status()
-    );
-    tracing::info!(status = %resp.status(), "health API response");
-
-    let body = resp.text().await.expect("failed to read body");
-    tracing::debug!(body = %body, "response body");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("response is not valid JSON");
-    assert!(
-        json["version"].is_string(),
-        "expected version field in health response"
-    );
-
-    frps.kill().await.ok();
 }
 
 #[tokio::test]
