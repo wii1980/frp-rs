@@ -110,18 +110,20 @@ def _run_cargo_command(cmd: List[str]) -> TestReport:
     return report
 
 
-def run_unit_tests(extra_args: List[str]) -> TestReport:
-    """Run cargo test --workspace (unit tests, non-ignored)."""
-    cmd = ["cargo", "test", "--workspace"] + extra_args
+def run_unit_tests(cargo_args: List[str]) -> TestReport:
+    cmd = ["cargo", "test", "--workspace"]
+    if cargo_args:
+        cmd.append("--")
+        cmd.extend(cargo_args)
     return _run_cargo_command(cmd)
 
 
-def run_e2e_tests(extra_args: List[str]) -> TestReport:
+def run_e2e_tests(runner_args: List[str]) -> TestReport:
     """Run E2E tests via e2e_runner.py if available, else cargo --ignored directly."""
     if E2E_RUNNER.exists():
-        cmd = [sys.executable, str(E2E_RUNNER)] + extra_args
+        cmd = [sys.executable, str(E2E_RUNNER)] + runner_args
     else:
-        cmd = ["cargo", "test", "--workspace", "--", "--ignored"] + extra_args
+        cmd = ["cargo", "test", "--workspace", "--", "--ignored"] + runner_args
     return _run_cargo_command(cmd)
 
 
@@ -493,6 +495,7 @@ def _tail(text: str, n: int) -> str:
 # ---------------------------------------------------------------------------
 
 def build_runner_args(args) -> List[str]:
+    """Build args for e2e_runner.py."""
     runner_args: List[str] = []
 
     if args.test:
@@ -501,8 +504,6 @@ def build_runner_args(args) -> List[str]:
         runner_args.extend(["--suite", args.suite])
     if args.package:
         runner_args.extend(["--package", args.package])
-    if args.e2e:
-        runner_args.append("--e2e")
     if args.release:
         runner_args.append("--release")
     if args.parallel:
@@ -517,6 +518,18 @@ def build_runner_args(args) -> List[str]:
         runner_args.append("--dry-run")
 
     return runner_args
+
+
+def build_cargo_test_args(args) -> List[str]:
+    """Build extra args that cargo test understands (goes after --)."""
+    cargo_args: List[str] = []
+    if args.parallel and args.parallel != 1:
+        cargo_args.extend(["--test-threads", str(args.parallel)])
+    if args.nocapture:
+        cargo_args.append("--nocapture")
+    if args.show_output:
+        cargo_args.append("--show-output")
+    return cargo_args
 
 
 def main():
@@ -561,6 +574,7 @@ Examples:
     args = parser.parse_args()
 
     runner_args = build_runner_args(args)
+    cargo_args = build_cargo_test_args(args)
     groups: List[TestGroup] = []
     combined_exit = 0
 
@@ -568,22 +582,22 @@ Examples:
         print("=" * 60)
         print("  Running Unit Tests")
         print("=" * 60)
-        unit_report = run_unit_tests(runner_args)
+        unit_report = run_unit_tests(cargo_args)
         groups.append(TestGroup(label="Unit Tests", report=unit_report))
         combined_exit = max(combined_exit, unit_report.exit_code)
 
         print("\n" + "=" * 60)
         print("  Running E2E Tests")
         print("=" * 60)
-        e2e_report = run_e2e_tests(runner_args)
+        e2e_report = run_e2e_tests(runner_args + ["--e2e"])
         groups.append(TestGroup(label="E2E Tests", report=e2e_report))
         combined_exit = max(combined_exit, e2e_report.exit_code)
     elif args.e2e:
-        e2e_report = run_e2e_tests(runner_args)
+        e2e_report = run_e2e_tests(runner_args + ["--e2e"])
         groups.append(TestGroup(label="E2E Tests", report=e2e_report))
         combined_exit = e2e_report.exit_code
     else:
-        unit_report = run_unit_tests(runner_args)
+        unit_report = run_unit_tests(cargo_args)
         groups.append(TestGroup(label="Unit Tests", report=unit_report))
         combined_exit = unit_report.exit_code
 
