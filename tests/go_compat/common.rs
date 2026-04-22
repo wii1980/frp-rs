@@ -2118,4 +2118,26 @@ pub fn init_tracing() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")
         .try_init();
+    cleanup_stale_processes();
+}
+
+/// Kill any `frps`/`frpc` processes left behind by a previous interrupted run of
+/// these Go-compatibility tests.  Because this test binary uses static port
+/// assignments (`PORTS_*`), a leftover process holding a port causes bind()
+/// failures such as `Address already in use`.  We scope the cleanup narrowly to
+/// commands whose argv references our `go_compat_*.toml` config files so we
+/// don't disturb any unrelated processes on the host.
+fn cleanup_stale_processes() {
+    use std::sync::Once;
+    static CLEANUP: Once = Once::new();
+    CLEANUP.call_once(|| {
+        // `pkill -f` matches against the full argv which includes
+        // "-c /path/to/go_compat_*.toml".  This is intentionally narrow so we
+        // only ever kill processes spawned by this test harness.
+        let _ = std::process::Command::new("pkill")
+            .args(["-9", "-f", r"go_compat_(frps|frpc).*\.toml"])
+            .status();
+        // Give the kernel a brief moment to release the bound ports.
+        std::thread::sleep(Duration::from_millis(200));
+    });
 }
