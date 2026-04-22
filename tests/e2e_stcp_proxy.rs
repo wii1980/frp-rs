@@ -107,7 +107,7 @@ log.level = "debug"
 [[visitors]]
 name = "visit-secret-tcp"
 type = "stcp"
-proxy_name = "secret-tcp"
+server_name = "secret-tcp"
 secret_key = "{secret_key}"
 bind_addr = "127.0.0.1"
 bind_port = {visitor_port}
@@ -197,7 +197,7 @@ async fn test_stcp_proxy_e2e() {
             .expect("failed to start frpc_visitor");
 
     wait_for_port(ports.visitor_port).await;
-    wait_for_proxy_ready(ports.visitor_port, "PROBE\r\n", 10).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
 
     let visitor_addr = format!("127.0.0.1:{}", ports.visitor_port);
     tracing::info!(visitor_addr = %visitor_addr, "connecting to visitor");

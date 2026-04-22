@@ -307,7 +307,19 @@ impl Control {
             }
             msg::TYPE_REQ_WORK_CONN => {
                 tracing::debug!("work connection requested");
-                self.initiate_work_conn().await?;
+                let connector = self.connector.clone();
+                let server_addr = format!("{}:{}", self.config.server_addr, self.config.server_port);
+                let run_id = self.run_id.clone();
+                let setter = self.setter.clone();
+                let proxy_manager = self.proxy_manager.clone();
+                let auth_token = self.config.auth.token.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = run_initiate_work_conn(
+                        &connector, &server_addr, &run_id, &setter, &proxy_manager, &auth_token,
+                    ).await {
+                        tracing::warn!(error = %e, "work conn failed");
+                    }
+                });
             }
             msg::TYPE_CLOSE_PROXY => {
                 let close: msg::CloseProxy = serde_json::from_slice(payload)?;
@@ -322,106 +334,114 @@ impl Control {
         }
         Ok(())
     }
+}
 
-    async fn initiate_work_conn(&self) -> anyhow::Result<()> {
-        tracing::info!("initiating work connection");
+async fn run_initiate_work_conn(
+    connector: &Connector,
+    server_addr: &str,
+    run_id: &str,
+    setter: &Arc<dyn auth::Setter + Send + Sync>,
+    proxy_manager: &Arc<RwLock<ProxyManager>>,
+    auth_token: &str,
+) -> anyhow::Result<()> {
+    tracing::info!("initiating work connection");
 
-        let stream = self.connect_to_server().await?;
+    let stream = connector.connect(server_addr).await?;
 
-        let (mut reader, mut writer) = tokio::io::split(stream);
+    let (mut reader, mut writer) = tokio::io::split(stream);
 
-        let mut new_work_conn = msg::NewWorkConn {
-            run_id: Some(self.run_id.clone()),
-            privilege_key: None,
-            timestamp: Some(chrono::Utc::now().timestamp()),
-        };
+    let mut new_work_conn = msg::NewWorkConn {
+        run_id: Some(run_id.to_string()),
+        privilege_key: None,
+        timestamp: Some(chrono::Utc::now().timestamp()),
+    };
 
-        self.setter
-            .set_new_work_conn(&mut new_work_conn)
-            .map_err(|e| anyhow::anyhow!(e))?;
+    setter
+        .set_new_work_conn(&mut new_work_conn)
+        .map_err(|e| anyhow::anyhow!(e))?;
 
-        msg::write_msg(&mut writer, msg::TYPE_NEW_WORK_CONN, &new_work_conn).await?;
+    msg::write_msg(&mut writer, msg::TYPE_NEW_WORK_CONN, &new_work_conn).await?;
 
-        let (msg_type, payload) = msg::read_raw(&mut reader).await?;
-        if msg_type != msg::TYPE_START_WORK_CONN {
-            anyhow::bail!("expected StartWorkConn, got type {msg_type:#x}");
-        }
-
-        let start_work_conn: msg::StartWorkConn = serde_json::from_slice(&payload)?;
-        if let Some(err) = start_work_conn.error {
-            anyhow::bail!("work connection rejected: {err}");
-        }
-
-        let proxy_name = start_work_conn.proxy_name.clone()
-            .ok_or_else(|| anyhow::anyhow!("missing proxy name in StartWorkConn"))?;
-
-        tracing::info!(proxy = %proxy_name, "work connection established");
-
-        let proxy_manager = self.proxy_manager.read().await;
-        let proxy_config = proxy_manager.get(&proxy_name)
-            .ok_or_else(|| anyhow::anyhow!("proxy not found: {proxy_name}"))?
-            .clone();
-        drop(proxy_manager);
-
-        let use_encryption = proxy_config.transport.use_encryption;
-        let use_compression = proxy_config.transport.use_compression;
-        let encryption_token = if use_encryption {
-            Some(self.config.auth.token.as_str())
-        } else {
-            None
-        };
-
-        let wrapper = ProxyWrapper::new(proxy_config.clone());
-        let proxy_type = proxy_config.r#type.clone();
-
-        if proxy_type == "udp" {
-            // UDP proxies need special handling via UdpPacket message protocol
-            let stream = reader.unsplit(writer);
-            crate::proxy_wrapper::in_udp_work_conn(
-                stream,
-                start_work_conn,
-                &wrapper,
-            ).await?;
-        } else {
-            let local_addr = wrapper.local_addr();
-
-            tracing::info!(proxy = %proxy_name, local = %local_addr, "connecting to local service");
-
-            let local_conn = TcpStream::connect(&local_addr).await.map_err(|e| {
-                tracing::error!(proxy = %proxy_name, target = %local_addr, error = %e, "local connect failed");
-                anyhow::anyhow!("failed to connect to local service {local_addr}: {e}")
-            })?;
-
-            tracing::info!(proxy = %proxy_name, local = %local_addr, "local connection established, starting join");
-
-            wrapper.connection_opened();
-
-            let result = if use_encryption || use_compression {
-                crate::proxy_wrapper::join_split_with_options(
-                    reader, writer, local_conn,
-                    use_encryption, use_compression,
-                    encryption_token,
-                ).await
-            } else {
-                crate::proxy_wrapper::join_split(reader, writer, local_conn).await
-            };
-
-            wrapper.connection_closed();
-
-            match result {
-                Ok(()) => {
-                    tracing::info!(proxy = %proxy_name, "connection closed normally");
-                }
-                Err(e) => {
-                    tracing::error!(proxy = %proxy_name, error = %e, "join error");
-                    return Err(e);
-                }
-            }
-        }
-
-        Ok(())
+    let (msg_type, payload) = msg::read_raw(&mut reader).await?;
+    if msg_type != msg::TYPE_START_WORK_CONN {
+        anyhow::bail!("expected StartWorkConn, got type {msg_type:#x}");
     }
 
+    let start_work_conn: msg::StartWorkConn = serde_json::from_slice(&payload)?;
+    if let Some(err) = start_work_conn.error {
+        anyhow::bail!("work connection rejected: {err}");
+    }
+
+    let proxy_name = start_work_conn.proxy_name.clone()
+        .ok_or_else(|| anyhow::anyhow!("missing proxy name in StartWorkConn"))?;
+
+    tracing::info!(proxy = %proxy_name, "work connection established");
+
+    let pm = proxy_manager.read().await;
+    let proxy_config = pm.get(&proxy_name)
+        .ok_or_else(|| anyhow::anyhow!("proxy not found: {proxy_name}"))?
+        .clone();
+    drop(pm);
+
+    let use_encryption = proxy_config.transport.use_encryption;
+    let use_compression = proxy_config.transport.use_compression;
+    let encryption_token = if use_encryption {
+        Some(auth_token)
+    } else {
+        None
+    };
+
+    let wrapper = ProxyWrapper::new(proxy_config.clone());
+    let proxy_type = proxy_config.r#type.clone();
+
+    if proxy_type == "udp" || proxy_type == "sudp" {
+        let stream = reader.unsplit(writer);
+        crate::proxy_wrapper::in_udp_work_conn(
+            stream,
+            start_work_conn,
+            &wrapper,
+        ).await?;
+    } else {
+        let local_addr = wrapper.local_addr();
+
+        tracing::info!(proxy = %proxy_name, local = %local_addr, "connecting to local service");
+
+        let local_conn = TcpStream::connect(&local_addr).await.map_err(|e| {
+            tracing::error!(proxy = %proxy_name, target = %local_addr, error = %e, "local connect failed");
+            anyhow::anyhow!("failed to connect to local service {local_addr}: {e}")
+        })?;
+
+        tracing::info!(proxy = %proxy_name, local = %local_addr, "local connection established, starting join");
+
+        wrapper.connection_opened();
+
+        let result = if use_encryption || use_compression {
+            crate::proxy_wrapper::join_split_with_options(
+                reader, writer, local_conn,
+                use_encryption, use_compression,
+                encryption_token,
+            ).await
+        } else {
+            crate::proxy_wrapper::join_split(reader, writer, local_conn).await
+        };
+
+        wrapper.connection_closed();
+
+        match result {
+            Ok(()) => {
+                tracing::info!(proxy = %proxy_name, "connection closed normally");
+            }
+            Err(e) => {
+                tracing::error!(proxy = %proxy_name, error = %e, "join error");
+                return Err(e);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+impl Control {
     /// Send `NewProxy` to server.
     ///
     /// # Errors
@@ -446,6 +466,16 @@ impl Control {
             metas: Some(metas),
             multiplexer: if proxy.multiplexer.is_empty() { None } else { Some(proxy.multiplexer.clone()) },
             sk: if proxy.secret_key.is_empty() { None } else { Some(proxy.secret_key.clone()) },
+            group: if proxy.load_balancer.group.is_empty() {
+                None
+            } else {
+                Some(proxy.load_balancer.group.clone())
+            },
+            group_key: if proxy.load_balancer.group_key.is_empty() {
+                None
+            } else {
+                Some(proxy.load_balancer.group_key.clone())
+            },
             ..Default::default()
         };
 

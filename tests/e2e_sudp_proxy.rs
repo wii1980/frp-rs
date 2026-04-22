@@ -105,7 +105,7 @@ log.level = "debug"
 [[visitors]]
 name = "visit-secret-udp"
 type = "sudp"
-proxy_name = "secret-udp"
+server_name = "secret-udp"
 secret_key = "test-sudp-secret"
 bind_addr = "127.0.0.1"
 bind_port = {visitor_port}

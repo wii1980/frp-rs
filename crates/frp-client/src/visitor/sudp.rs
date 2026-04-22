@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 use frp_common::config::visitor::VisitorConfig;
@@ -144,10 +143,11 @@ async fn handle_sudp_packet(
     let (mut server_reader, mut mut_server_writer) = tokio::io::split(server_conn);
 
     let timestamp = chrono::Utc::now().timestamp();
+    let sign_key = frp_common::auth::get_auth_key(&secret_key, timestamp);
     let visitor_conn = NewVisitorConn {
         run_id: run_id.clone(),
         proxy_name: Some(server_name.clone()),
-        sign_key: Some(secret_key.clone()),
+        sign_key: Some(sign_key),
         timestamp: Some(timestamp),
         use_encryption: Some(false),
         use_compression: Some(false),
@@ -167,13 +167,24 @@ async fn handle_sudp_packet(
 
     tracing::info!(proxy = %server_name, "SUDP visitor connection established");
 
-    mut_server_writer.write_all(&packet_data).await?;
+    let udp_packet = frp_common::msg::UdpPacket {
+        content: Some(packet_data),
+        local_addr: Some(local_addr.to_string()),
+        remote_addr: None,
+    };
+    frp_common::msg::write_msg(
+        &mut mut_server_writer,
+        frp_common::msg::TYPE_UDP_PACKET,
+        &udp_packet,
+    ).await?;
 
-    let mut response_buf = vec![0u8; 65535];
-    let n = server_reader.read(&mut response_buf).await?;
-    if n > 0 {
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
-        socket.send_to(&response_buf[..n], local_addr).await?;
+    let (_resp_type, resp_payload) = frp_common::msg::read_raw(&mut server_reader).await?;
+    let resp_packet: frp_common::msg::UdpPacket = serde_json::from_slice(&resp_payload)?;
+    if let Some(content) = resp_packet.content {
+        if !content.is_empty() {
+            let socket = UdpSocket::bind("0.0.0.0:0").await?;
+            socket.send_to(&content, local_addr).await?;
+        }
     }
 
     Ok(())

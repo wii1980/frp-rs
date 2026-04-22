@@ -803,7 +803,7 @@ async fn handle_new_proxy(
     pm: &Arc<PortManager>,
     pr: &Arc<ProxyRegistry>,
     vhost_http_port: u16,
-    _vhost_https_port: u16,
+    vhost_https_port: u16,
     token: &str,
 ) -> anyhow::Result<()> {
     let new_proxy: msg::NewProxy = serde_json::from_slice(payload)?;
@@ -869,6 +869,8 @@ async fn handle_new_proxy(
         // Register and start proxy based on type
         let result = match proxy_type.as_str() {
             "tcp" if remote_port > 0 => {
+                let group = new_proxy.group.clone();
+                let group_key = new_proxy.group_key.clone();
                 pr.register_tcp_proxy(
                     proxy_name.clone(),
                     local_ip,
@@ -879,6 +881,8 @@ async fn handle_new_proxy(
                     use_encryption,
                     use_compression,
                     token.to_string(),
+                    group,
+                    group_key,
                 ).await
             }
             "udp" if remote_port > 0 => {
@@ -891,10 +895,21 @@ async fn handle_new_proxy(
                     cm.clone(),
                 ).await
             }
-            "http" => {
+            "http" | "https" => {
+                // `http` and `https` proxies share the same route table; the
+                // server has two separate vhost listeners (plain HTTP on
+                // `vhost_http_port` and TLS-terminating HTTPS on
+                // `vhost_https_port`) that both dispatch via `http_routes`,
+                // so the distinction only changes which default vhost port
+                // we fall back to for logging.
+                let default_vhost = if proxy_type == "https" {
+                    i32::from(vhost_https_port)
+                } else {
+                    i32::from(vhost_http_port)
+                };
                 let vhost_port = new_proxy.metas.as_ref()
                     .and_then(|m| m.get("vhost_port").and_then(|v| v.parse().ok()))
-                    .unwrap_or(i32::from(vhost_http_port));
+                    .unwrap_or(default_vhost);
                 let custom_domains = new_proxy.custom_domains.clone().unwrap_or_default();
                 if vhost_port > 0 {
                     pr.register_http_proxy(
@@ -911,7 +926,11 @@ async fn handle_new_proxy(
                         token.to_string(),
                     ).await
                 } else {
-                    tracing::warn!(proxy_name = %proxy_name, "no vhost_http_port configured");
+                    tracing::warn!(
+                        proxy_name = %proxy_name,
+                        proxy_type = %proxy_type,
+                        "no vhost port configured for http/https proxy"
+                    );
                     Ok(())
                 }
             }
@@ -931,7 +950,7 @@ async fn handle_new_proxy(
                     Ok(())
                 }
             }
-            "stcp" => {
+            "stcp" | "sudp" => {
                 let sk = new_proxy.sk.clone().unwrap_or_default();
                 pr.register_stcp_proxy(
                     proxy_name.clone(),
@@ -1170,12 +1189,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_handle_new_proxy_port_unavailable() {
+    async fn test_handle_new_proxy_port_reusable() {
         let cm = Arc::new(ControlManager::new());
         let pm = Arc::new(PortManager::new());
         let pr = Arc::new(ProxyRegistry::new());
 
-        // Register a control
         let login = msg::Login {
             run_id: Some("test-run-id".into()),
             ..Default::default()
@@ -1183,7 +1201,7 @@ mod tests {
         let control = crate::control::Control::new_for_tests(login);
         cm.add(control);
 
-        // Acquire the port first
+        // Acquire the port first (simulates another proxy using same port in LB group)
         pm.acquire(8080).unwrap();
 
         let new_proxy = msg::NewProxy {
@@ -1199,15 +1217,14 @@ mod tests {
             .await
             .unwrap();
 
-        // Parse the response
         let (msg_type, resp_payload) = msg::read_raw(&mut std::io::Cursor::new(&writer))
             .await
             .unwrap();
         assert_eq!(msg_type, msg::TYPE_NEW_PROXY_RESP);
 
         let resp: msg::NewProxyResp = serde_json::from_slice(&resp_payload).unwrap();
-        assert!(resp.error.is_some());
-        assert!(resp.error.unwrap().contains("unavailable"));
+        // With ref-counted PortManager, same port can be acquired by multiple proxies (LB groups)
+        assert!(resp.error.is_none());
     }
 
     #[tokio::test]

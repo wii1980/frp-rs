@@ -7,10 +7,13 @@ use tokio::sync::broadcast;
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
 
+use std::sync::atomic::Ordering;
+
 use frp_common::msg;
 
 use crate::control_manager::ControlManager;
 use crate::proxy::{join, join_with_options, ProxyStats};
+use crate::proxy_registry::TcpGroup;
 use crate::vhost;
 
 /// Run a TCP proxy whose backend is reached through a work connection opened
@@ -79,6 +82,81 @@ pub(super) async fn run_tcp_proxy_via_work_conn(
     }
 
     tracing::info!(proxy = %name, "tcp proxy stopped");
+    Ok(())
+}
+
+/// Run the shared TCP listener for a load-balancer group.  Each incoming
+/// connection is dispatched round-robin to one of the currently registered
+/// group members.
+pub(super) async fn run_tcp_proxy_group(
+    group_name: String,
+    listen_addr: String,
+    cm: Arc<ControlManager>,
+    group: Arc<TcpGroup>,
+    stats: Arc<ProxyStats>,
+) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(&listen_addr).await?;
+    let mut shutdown_rx = group.shutdown_tx.subscribe();
+
+    tracing::info!(group = %group_name, listen = %listen_addr, "tcp lb-group proxy listening");
+
+    loop {
+        tokio::select! {
+            result = listener.accept() => {
+                match result {
+                    Ok((user_conn, peer_addr)) => {
+                        let member = {
+                            let members = group.members.read().await;
+                            if members.is_empty() {
+                                tracing::warn!(group = %group_name, "no members in group, dropping connection");
+                                drop(user_conn);
+                                continue;
+                            }
+                            let idx = group.next_idx.fetch_add(1, Ordering::Relaxed) % members.len();
+                            members[idx].clone()
+                        };
+
+                        tracing::info!(
+                            group = %group_name,
+                            proxy = %member.proxy_name,
+                            peer = %peer_addr,
+                            "accepted (lb-group dispatch)"
+                        );
+
+                        stats.active_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        stats.total_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+                        let cm = cm.clone();
+                        let stats = stats.clone();
+                        let proxy_name = member.proxy_name.clone();
+                        let run_id = member.run_id.clone();
+                        let auth_token = member.auth_token.clone();
+                        let use_encryption = member.use_encryption;
+                        let use_compression = member.use_compression;
+
+                        tokio::spawn(async move {
+                            if let Err(e) = bridge_user_to_work_conn(
+                                proxy_name.clone(), run_id, cm, user_conn, peer_addr,
+                                use_encryption, use_compression, &auth_token,
+                            ).await {
+                                tracing::error!(proxy = %proxy_name, error = %e, "lb-group work-conn bridge error");
+                            }
+                            stats.active_connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        });
+                    }
+                    Err(e) => {
+                        tracing::error!(group = %group_name, error = %e, "accept failed");
+                    }
+                }
+            }
+            _ = shutdown_rx.recv() => {
+                tracing::info!(group = %group_name, "lb-group shutdown signal received");
+                break;
+            }
+        }
+    }
+
+    tracing::info!(group = %group_name, "tcp lb-group proxy stopped");
     Ok(())
 }
 

@@ -1,5 +1,7 @@
 mod runner;
 
+use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -8,6 +10,26 @@ use tokio::sync::broadcast;
 use crate::control_manager::ControlManager;
 use crate::proxy::ProxyStats;
 use crate::vhost;
+
+/// One member of a TCP load-balancer group.
+#[derive(Clone)]
+pub(crate) struct TcpGroupMember {
+    pub proxy_name: String,
+    pub run_id: String,
+    pub use_encryption: bool,
+    pub use_compression: bool,
+    pub auth_token: String,
+}
+
+/// A group of TCP proxies sharing the same `remote_port`, whose members
+/// serve incoming user connections in round-robin order.  All members of
+/// a group must have registered with the same `group_key`.
+pub(crate) struct TcpGroup {
+    pub group_key: String,
+    pub members: tokio::sync::RwLock<Vec<TcpGroupMember>>,
+    pub next_idx: AtomicUsize,
+    pub shutdown_tx: broadcast::Sender<()>,
+}
 
 /// Proxy runtime status.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -38,6 +60,10 @@ pub struct ProxyRuntime {
     /// The `run_id` of the control connection that owns this proxy.
     /// Populated for TCP proxies registered via work-conn mode.
     pub run_id: Option<String>,
+    /// The load-balancer group this proxy belongs to, identified by
+    /// `(remote_port, group_name)`.  When set, the proxy shares a listener
+    /// with the other members of the group.
+    pub group: Option<(u16, String)>,
     shutdown_tx: broadcast::Sender<()>,
 }
 
@@ -58,6 +84,8 @@ impl ProxyRuntime {
 pub struct ProxyRegistry {
     proxies: DashMap<String, ProxyRuntime>,
     http_routes: Arc<tokio::sync::RwLock<vhost::VhostRouter>>,
+    /// TCP load-balancer groups keyed by `(remote_port, group_name)`.
+    tcp_groups: Arc<tokio::sync::Mutex<HashMap<(u16, String), Arc<TcpGroup>>>>,
 }
 
 #[allow(clippy::unused_async)]
@@ -67,11 +95,14 @@ impl ProxyRegistry {
         Self {
             proxies: DashMap::new(),
             http_routes: Arc::new(tokio::sync::RwLock::new(vhost::VhostRouter::new())),
+            tcp_groups: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
     #[allow(clippy::unused_async)]
     #[allow(clippy::missing_errors_doc)]
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
     pub async fn register_tcp_proxy(
         &self,
         name: String,
@@ -83,6 +114,8 @@ impl ProxyRegistry {
         use_encryption: bool,
         use_compression: bool,
         auth_token: String,
+        group: Option<String>,
+        group_key: Option<String>,
     ) -> anyhow::Result<()> {
         let proxy_name = name.clone();
         let proxy_name_for_log = proxy_name.clone();
@@ -91,6 +124,100 @@ impl ProxyRegistry {
             anyhow::bail!("proxy {proxy_name} already exists");
         }
 
+        let port_u16 = u16::try_from(remote_port.unsigned_abs())
+            .map_err(|_| anyhow::anyhow!("invalid remote_port {remote_port}"))?;
+
+        // Path 1: load-balancer group. Join existing group (no new listener)
+        // or create the group together with its listener.
+        if let Some(group_name) = group.as_ref().filter(|g| !g.is_empty()).cloned() {
+            let key = group_key.unwrap_or_default();
+            let group_tuple = (port_u16, group_name.clone());
+
+            let stats = Arc::new(ProxyStats::default());
+            let (proxy_shutdown_tx, _) = broadcast::channel(1);
+
+            let member = TcpGroupMember {
+                proxy_name: proxy_name.clone(),
+                run_id: run_id.clone(),
+                use_encryption,
+                use_compression,
+                auth_token: auth_token.clone(),
+            };
+
+            let (group_arc, needs_listener) = {
+                let mut groups = self.tcp_groups.lock().await;
+                if let Some(existing) = groups.get(&group_tuple) {
+                    if existing.group_key != key {
+                        anyhow::bail!(
+                            "load_balancer group_key mismatch for group {group_name} on port {port_u16}"
+                        );
+                    }
+                    existing.members.write().await.push(member);
+                    (existing.clone(), false)
+                } else {
+                    let (group_shutdown_tx, _) = broadcast::channel(1);
+                    let new_group = Arc::new(TcpGroup {
+                        group_key: key,
+                        members: tokio::sync::RwLock::new(vec![member]),
+                        next_idx: AtomicUsize::new(0),
+                        shutdown_tx: group_shutdown_tx,
+                    });
+                    groups.insert(group_tuple.clone(), new_group.clone());
+                    (new_group, true)
+                }
+            };
+
+            let runtime = ProxyRuntime {
+                name: proxy_name.clone(),
+                proxy_type: "tcp".to_string(),
+                remote_port,
+                local_ip: local_ip.clone(),
+                local_port,
+                status: ProxyStatus::Running,
+                stats: stats.clone(),
+                use_encryption,
+                use_compression,
+                auth_token,
+                secret_key: String::new(),
+                run_id: Some(run_id),
+                group: Some(group_tuple),
+                shutdown_tx: proxy_shutdown_tx,
+            };
+            self.proxies.insert(proxy_name.clone(), runtime);
+
+            if needs_listener {
+                let listen_addr = format!("0.0.0.0:{remote_port}");
+                let group_for_spawn = group_arc.clone();
+                let group_name_for_log = group_name.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = runner::run_tcp_proxy_group(
+                        group_name_for_log.clone(),
+                        listen_addr,
+                        cm,
+                        group_for_spawn,
+                        stats,
+                    )
+                    .await
+                    {
+                        tracing::error!(group = %group_name_for_log, error = %e, "tcp group proxy error");
+                    }
+                });
+                tracing::info!(
+                    proxy = %proxy_name_for_log,
+                    group = %group_name,
+                    "tcp proxy registered and started as new lb-group leader"
+                );
+            } else {
+                tracing::info!(
+                    proxy = %proxy_name_for_log,
+                    group = %group_name,
+                    "tcp proxy joined existing lb-group"
+                );
+            }
+            return Ok(());
+        }
+
+        // Path 2: plain single-proxy listener.
         let (shutdown_tx, _) = broadcast::channel(1);
         let stats = Arc::new(ProxyStats::default());
 
@@ -109,6 +236,7 @@ impl ProxyRegistry {
             auth_token: auth_token.clone(),
             secret_key: String::new(),
             run_id: Some(run_id_for_runtime),
+            group: None,
             shutdown_tx: shutdown_tx.clone(),
         };
 
@@ -182,6 +310,7 @@ impl ProxyRegistry {
             auth_token,
             secret_key,
             run_id: Some(run_id),
+            group: None,
             shutdown_tx,
         };
 
@@ -224,6 +353,7 @@ impl ProxyRegistry {
             auth_token: String::new(),
             secret_key: String::new(),
             run_id: Some(run_id.clone()),
+            group: None,
             shutdown_tx: shutdown_tx.clone(),
         };
 
@@ -294,6 +424,7 @@ impl ProxyRegistry {
             auth_token,
             secret_key: String::new(),
             run_id: Some(run_id),
+            group: None,
             shutdown_tx: shutdown_tx.clone(),
         };
 
@@ -354,6 +485,7 @@ impl ProxyRegistry {
             auth_token: String::new(),
             secret_key: String::new(),
             run_id: None,
+            group: None,
             shutdown_tx: shutdown_tx.clone(),
         };
 
@@ -421,6 +553,7 @@ impl ProxyRegistry {
             auth_token: String::new(),
             secret_key: String::new(),
             run_id: None,
+            group: None,
             shutdown_tx,
         };
 
@@ -440,15 +573,38 @@ impl ProxyRegistry {
     /// # Errors
     /// Returns error if proxy not found.
     pub fn unregister_proxy(&self, name: &str) -> anyhow::Result<()> {
-        if let Some(runtime) = self.proxies.get(name) {
-            runtime.shutdown_tx.send(()).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let group_info = if let Some(runtime) = self.proxies.get(name) {
+            let _ = runtime.shutdown_tx.send(());
+            let group_info = runtime.group.clone();
             drop(runtime);
             self.proxies.remove(name);
-            tracing::info!(proxy = %name, "proxy unregistered");
-            Ok(())
+            group_info
         } else {
             anyhow::bail!("proxy {name} not found");
+        };
+
+        if let Some(group_tuple) = group_info {
+            let name = name.to_string();
+            let tcp_groups = self.tcp_groups.clone();
+            tokio::spawn(async move {
+                let mut groups = tcp_groups.lock().await;
+                let drop_group = if let Some(group) = groups.get(&group_tuple) {
+                    let mut members = group.members.write().await;
+                    members.retain(|m| m.proxy_name != name);
+                    members.is_empty()
+                } else {
+                    false
+                };
+                if drop_group {
+                    if let Some(group) = groups.remove(&group_tuple) {
+                        let _ = group.shutdown_tx.send(());
+                    }
+                }
+            });
         }
+
+        tracing::info!(proxy = %name, "proxy unregistered");
+        Ok(())
     }
 
     /// Get a proxy runtime by name.
@@ -539,6 +695,7 @@ mod tests {
             auth_token: String::new(),
             secret_key: String::new(),
             run_id: None,
+            group: None,
             shutdown_tx,
         };
 
@@ -622,6 +779,7 @@ mod tests {
             auth_token: String::new(),
             secret_key: String::new(),
             run_id: None,
+            group: None,
             shutdown_tx,
         };
 
