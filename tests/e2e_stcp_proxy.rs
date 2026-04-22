@@ -276,16 +276,10 @@ async fn test_stcp_wrong_key_rejected() {
             .await
             .expect("failed to start frpc_visitor");
 
-    let visitor_addr = format!("127.0.0.1:{}", ports.visitor_port);
-    tracing::info!(visitor_addr = %visitor_addr, "connecting to visitor with wrong key");
-
     wait_for_port(ports.visitor_port).await;
 
-    let connect_result = timeout(
-        Duration::from_secs(3),
-        TcpStream::connect(&visitor_addr),
-    )
-    .await;
+    let visitor_addr = format!("127.0.0.1:{}", ports.visitor_port);
+    let connect_result = timeout(Duration::from_secs(3), TcpStream::connect(&visitor_addr)).await;
 
     match connect_result {
         Ok(Ok(mut stream)) => {
@@ -298,46 +292,24 @@ async fn test_stcp_wrong_key_rejected() {
             match read_result {
                 Ok(Ok(n)) if n > 0 => {
                     let response_str = String::from_utf8_lossy(&buf[..n]);
-                    let got_echo = response_str.trim() == test_data.trim();
-                    if got_echo {
-                        frps.kill().await.ok();
-                        frpc_server.kill().await.ok();
-                        frpc_visitor.kill().await.ok();
-                        echo_handle.abort();
-                        panic!(
-                            "Expected echo to fail with wrong secret_key, but got response: '{}'",
-                            response_str.trim()
-                        );
-                    }
-                    tracing::info!(
-                        response = %response_str.trim(),
-                        "got non-echo response (expected failure)"
+                    assert_ne!(
+                        response_str.trim(),
+                        test_data.trim(),
+                        "STCP with wrong secret_key should NOT echo data back — security check failed"
                     );
                 }
-                Ok(Ok(_)) => {
-                    tracing::info!("no response data (connection closed) — wrong key rejected");
-                }
-                Ok(Err(e)) => {
-                    tracing::info!(error = %e, "read error — wrong key rejected");
-                }
-                Err(_) => {
-                    tracing::info!("read timeout — wrong key rejected");
+                Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
+                    // Connection closed, read error, or timeout — all are correct rejection behavior
                 }
             }
         }
-        Ok(Err(e)) => {
-            tracing::info!(error = %e, "connection failed — wrong key rejected");
-        }
-        Err(_) => {
-            tracing::info!("connection timeout — wrong key rejected");
+        Ok(Err(_)) | Err(_) => {
+            // Connection refused or timeout — correct rejection behavior
         }
     }
 
-    tracing::info!("cleaning up processes");
     frpc_visitor.kill().await.ok();
     frpc_server.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();
-
-    tracing::info!("STCP wrong key test completed successfully");
 }
