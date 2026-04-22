@@ -13,7 +13,10 @@ use crate::port_manager::PortManager;
 use crate::proxy::join;
 use crate::proxy_registry::ProxyRegistry;
 
-async fn route_tls_stream<S>(
+/// Route a stream based on its first byte (work conn, visitor conn, or control).
+///
+/// Works for TLS streams, yamux sub-streams, and any other `AsyncRead + AsyncWrite` stream.
+pub(super) async fn route_stream<S>(
     stream: S,
     cm: Arc<ControlManager>,
     pm: Arc<PortManager>,
@@ -170,6 +173,129 @@ where
     Ok(())
 }
 
+use frp_common::transport::connector::AsyncStream;
+
+/// Handle a TCP connection with yamux multiplexing enabled.
+///
+/// Performs optional TLS upgrade, then wraps the stream in a yamux server
+/// session. Each accepted yamux sub-stream is routed via [`route_stream`].
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_muxed_connection(
+    stream: tokio::net::TcpStream,
+    cm: Arc<ControlManager>,
+    pm: Arc<PortManager>,
+    pr: Arc<ProxyRegistry>,
+    verifier: Arc<dyn auth::Verifier + Send + Sync>,
+    disable_custom_tls_first_byte: bool,
+    nat_hole: Arc<NatHoleCoordinator>,
+    vhost_http_port: u16,
+    vhost_https_port: u16,
+    token: String,
+    tls_acceptor: Option<Arc<tokio_rustls::TlsAcceptor>>,
+) -> anyhow::Result<()> {
+    let peer_addr = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+
+    let boxed: Box<dyn AsyncStream> = {
+        let mut s = stream;
+        if !disable_custom_tls_first_byte {
+            match tls_transport::peek_tls_first_byte(&mut s).await {
+                Ok(true) => {
+                    tracing::info!(peer = %peer_addr, "detected TLS first byte on muxed connection");
+                    match tls_transport::consume_tls_first_byte(&mut s).await {
+                        Ok(true) => {
+                            tracing::debug!("0x17 consumed, proceeding with TLS accept");
+                        }
+                        Ok(false) => {
+                            tracing::debug!("standard TLS (0x16) detected, stream intact");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "failed to consume TLS first byte");
+                        }
+                    }
+
+                    if let Some(ref acceptor) = tls_acceptor {
+                        match acceptor.accept(s).await {
+                            Ok(tls_stream) => {
+                                tracing::info!(peer = %peer_addr, "TLS handshake completed for muxed connection");
+                                return run_yamux_session(
+                                    Box::new(tls_stream), cm, pm, pr, verifier, nat_hole,
+                                    vhost_http_port, vhost_https_port, token,
+                                )
+                                .await;
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, peer = %peer_addr, "TLS handshake failed");
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                Ok(false) => {
+                    tracing::debug!(peer = %peer_addr, "no TLS detected, using raw TCP for yamux");
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "failed to peek first byte, using raw TCP for yamux");
+                }
+            }
+        }
+        Box::new(s)
+    };
+
+    run_yamux_session(
+        boxed, cm, pm, pr, verifier, nat_hole, vhost_http_port, vhost_https_port, token,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_yamux_session(
+    stream: Box<dyn AsyncStream>,
+    cm: Arc<ControlManager>,
+    pm: Arc<PortManager>,
+    pr: Arc<ProxyRegistry>,
+    verifier: Arc<dyn auth::Verifier + Send + Sync>,
+    nat_hole: Arc<NatHoleCoordinator>,
+    vhost_http_port: u16,
+    vhost_https_port: u16,
+    token: String,
+) -> anyhow::Result<()> {
+    let mut session = frp_common::transport::yamux::new_server_session(stream, None);
+
+    tracing::debug!("yamux server session created");
+
+    loop {
+        match frp_common::transport::yamux::accept_stream(&mut session).await {
+            Ok(stream_handle) => {
+                tracing::debug!("accepted yamux sub-stream");
+
+                let cm = cm.clone();
+                let pm = pm.clone();
+                let pr = pr.clone();
+                let verifier = verifier.clone();
+                let nat_hole = nat_hole.clone();
+                let token = token.clone();
+
+                tokio::spawn(async move {
+                    if let Err(e) = route_stream(
+                        stream_handle, cm, pm, pr, verifier, nat_hole,
+                        vhost_http_port, vhost_https_port, token,
+                    )
+                    .await
+                    {
+                        tracing::debug!(error = %e, "yamux sub-stream closed");
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "yamux session ended");
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub(super) async fn handle_control_connection(
     stream: tokio::net::TcpStream,
     cm: Arc<ControlManager>,
@@ -205,7 +331,7 @@ pub(super) async fn handle_control_connection(
                     match acceptor.accept(stream).await {
                         Ok(tls_stream) => {
                             tracing::info!(peer = %peer_addr, "TLS handshake completed");
-                            return route_tls_stream(
+                            return route_stream(
                                 tls_stream, cm, pm, pr, verifier, nat_hole,
                                 vhost_http_port, vhost_https_port, token,
                             ).await;
@@ -742,6 +868,11 @@ async fn handle_new_proxy(
                         remote_port,
                         vhost_port,
                         custom_domains,
+                        run_id.to_string(),
+                        cm.clone(),
+                        use_encryption,
+                        use_compression,
+                        token.to_string(),
                     ).await
                 } else {
                     tracing::warn!(proxy_name = %proxy_name, "no vhost_http_port configured");

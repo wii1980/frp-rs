@@ -99,6 +99,7 @@ fn extract_host_from_bytes(data: &[u8]) -> anyhow::Result<String> {
 /// Virtual host router entry.
 #[derive(Debug, Clone)]
 struct VhostRoute {
+    proxy_name: String,
     local_ip: String,
     local_port: i32,
 }
@@ -124,21 +125,21 @@ impl VhostRouter {
     }
 
     /// Add an exact domain route.
-    pub fn add_exact(&mut self, domain: &str, local_ip: String, local_port: i32) {
+    pub fn add_exact(&mut self, domain: &str, proxy_name: &str, local_ip: String, local_port: i32) {
         self.exact_routes.insert(
             domain.to_string(),
-            VhostRoute { local_ip, local_port },
+            VhostRoute { proxy_name: proxy_name.to_string(), local_ip, local_port },
         );
     }
 
     /// Add a wildcard domain route (e.g., "example.com" matches "*.example.com").
-    pub fn add_wildcard(&mut self, suffix: &str, local_ip: String, local_port: i32) {
-        self.wildcard_routes.insert(suffix.to_string(), VhostRoute { local_ip, local_port });
+    pub fn add_wildcard(&mut self, suffix: &str, proxy_name: &str, local_ip: String, local_port: i32) {
+        self.wildcard_routes.insert(suffix.to_string(), VhostRoute { proxy_name: proxy_name.to_string(), local_ip, local_port });
     }
 
     /// Set the default route for unmatched domains.
-    pub fn set_default(&mut self, local_ip: String, local_port: i32) {
-        self.default_route = Some(VhostRoute { local_ip, local_port });
+    pub fn set_default(&mut self, proxy_name: &str, local_ip: String, local_port: i32) {
+        self.default_route = Some(VhostRoute { proxy_name: proxy_name.to_string(), local_ip, local_port });
     }
 
     /// Remove an exact domain route.
@@ -158,23 +159,23 @@ impl VhostRouter {
 
     /// Route a host to a local address.
     ///
-    /// Returns `Option<(local_ip, local_port)>` if a route is found.
+    /// Returns `Option<(proxy_name, local_ip, local_port)>` if a route is found.
     #[must_use]
-    pub fn route(&self, host: &str) -> Option<(String, i32)> {
+    pub fn route(&self, host: &str) -> Option<(String, String, i32)> {
         // First try exact match
         if let Some(route) = self.exact_routes.get(host) {
-            return Some((route.local_ip.clone(), route.local_port));
+            return Some((route.proxy_name.clone(), route.local_ip.clone(), route.local_port));
         }
 
         // Then try wildcard match
         for (suffix, route) in &self.wildcard_routes {
             if host.ends_with(&format!(".{suffix}")) || host == suffix {
-                return Some((route.local_ip.clone(), route.local_port));
+                return Some((route.proxy_name.clone(), route.local_ip.clone(), route.local_port));
             }
         }
 
         // Finally try default route
-        self.default_route.as_ref().map(|r| (r.local_ip.clone(), r.local_port))
+        self.default_route.as_ref().map(|r| (r.proxy_name.clone(), r.local_ip.clone(), r.local_port))
     }
 }
 
@@ -296,7 +297,7 @@ where
 
     // Route to local address
     let local_addr = if let Some(addr) = router.route(&host) {
-        format!("{}:{}", addr.0, addr.1)
+        format!("{}:{}", addr.1, addr.2)
     } else {
         let proxy_name = find_proxy_by_domain(proxies, &host);
         if let Some(proxy) = proxies.get(&proxy_name) {
@@ -418,43 +419,43 @@ mod tests {
     #[test]
     fn test_vhost_router_exact_match() {
         let mut router = VhostRouter::new();
-        router.add_exact("example.com", "192.168.1.1".to_string(), 8080);
+        router.add_exact("example.com", "test-proxy", "192.168.1.1".to_string(), 8080);
 
-        assert_eq!(router.route("example.com"), Some(("192.168.1.1".to_string(), 8080)));
+        assert_eq!(router.route("example.com"), Some(("test-proxy".to_string(), "192.168.1.1".to_string(), 8080)));
         assert_eq!(router.route("other.com"), None);
     }
 
     #[test]
     fn test_vhost_router_wildcard_match() {
         let mut router = VhostRouter::new();
-        router.add_wildcard("example.com", "192.168.1.1".to_string(), 8080);
+        router.add_wildcard("example.com", "wild-proxy", "192.168.1.1".to_string(), 8080);
 
-        assert_eq!(router.route("sub.example.com"), Some(("192.168.1.1".to_string(), 8080)));
-        assert_eq!(router.route("deep.sub.example.com"), Some(("192.168.1.1".to_string(), 8080)));
+        assert_eq!(router.route("sub.example.com"), Some(("wild-proxy".to_string(), "192.168.1.1".to_string(), 8080)));
+        assert_eq!(router.route("deep.sub.example.com"), Some(("wild-proxy".to_string(), "192.168.1.1".to_string(), 8080)));
         assert_eq!(router.route("other.com"), None);
     }
 
     #[test]
     fn test_vhost_router_default_route() {
         let mut router = VhostRouter::new();
-        router.set_default("192.168.1.1".to_string(), 8080);
+        router.set_default("default-proxy", "192.168.1.1".to_string(), 8080);
 
-        assert_eq!(router.route("any.com"), Some(("192.168.1.1".to_string(), 8080)));
+        assert_eq!(router.route("any.com"), Some(("default-proxy".to_string(), "192.168.1.1".to_string(), 8080)));
     }
 
     #[test]
     fn test_vhost_router_priority() {
         let mut router = VhostRouter::new();
-        router.add_exact("example.com", "10.0.0.1".to_string(), 9000);
-        router.add_wildcard("example.com", "10.0.0.2".to_string(), 9001);
-        router.set_default("10.0.0.3".to_string(), 9002);
+        router.add_exact("example.com", "exact-proxy", "10.0.0.1".to_string(), 9000);
+        router.add_wildcard("example.com", "wild-proxy", "10.0.0.2".to_string(), 9001);
+        router.set_default("default-proxy", "10.0.0.3".to_string(), 9002);
 
         // Exact match should take priority
-        assert_eq!(router.route("example.com"), Some(("10.0.0.1".to_string(), 9000)));
+        assert_eq!(router.route("example.com"), Some(("exact-proxy".to_string(), "10.0.0.1".to_string(), 9000)));
         // Wildcard match
-        assert_eq!(router.route("sub.example.com"), Some(("10.0.0.2".to_string(), 9001)));
+        assert_eq!(router.route("sub.example.com"), Some(("wild-proxy".to_string(), "10.0.0.2".to_string(), 9001)));
         // Default fallback
-        assert_eq!(router.route("other.com"), Some(("10.0.0.3".to_string(), 9002)));
+        assert_eq!(router.route("other.com"), Some(("default-proxy".to_string(), "10.0.0.3".to_string(), 9002)));
     }
 
     #[tokio::test]

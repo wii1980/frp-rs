@@ -375,7 +375,7 @@ where
     // Route to local address
     let local_addr = {
         let routes = http_routes.read().await;
-        if let Some((local_ip, local_port)) = routes.route(&host) {
+        if let Some((_proxy_name, local_ip, local_port)) = routes.route(&host) {
             format!("{local_ip}:{local_port}")
         } else {
             tracing::warn!(host = %host, "no route found for host");
@@ -469,7 +469,7 @@ where
 
     let (_host, local_addr) = {
         let routes = http_routes.read().await;
-        if let Some((local_ip, local_port)) = routes.route("*") {
+        if let Some((_proxy_name, local_ip, local_port)) = routes.route("*") {
             (String::new(), format!("{local_ip}:{local_port}"))
         } else {
             (String::new(), default_local_addr.clone())

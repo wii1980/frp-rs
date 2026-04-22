@@ -161,6 +161,7 @@ impl Service {
                             let disable_custom_tls_first_byte = self.cfg.transport.tls.disable_custom_tls_first_byte;
                             let vhost_http_port = self.cfg.vhost_http_port;
                             let vhost_https_port = self.cfg.vhost_https_port;
+                            let tcp_mux = self.cfg.transport.tcp_mux;
                             let mut conn_shutdown_rx = self.shutdown_tx.subscribe();
 
                             tokio::spawn(async move {
@@ -170,7 +171,19 @@ impl Service {
                                 };
 
                                 tokio::select! {
-                                    result = handler::handle_control_connection(stream, cm, pm, pr, verifier, disable_custom_tls_first_byte, nat_hole, vhost_http_port, vhost_https_port, token, tls_acceptor) => {
+                                    result = async {
+                                        if tcp_mux {
+                                            handler::handle_muxed_connection(
+                                                stream, cm, pm, pr, verifier, disable_custom_tls_first_byte,
+                                                nat_hole, vhost_http_port, vhost_https_port, token, tls_acceptor,
+                                            ).await
+                                        } else {
+                                            handler::handle_control_connection(
+                                                stream, cm, pm, pr, verifier, disable_custom_tls_first_byte,
+                                                nat_hole, vhost_http_port, vhost_https_port, token, tls_acceptor,
+                                            ).await
+                                        }
+                                    } => {
                                         if let Err(e) = result {
                                             tracing::warn!(error = %e, "control connection closed");
                                         }
@@ -201,9 +214,11 @@ impl Service {
         if self.cfg.vhost_http_port > 0 {
             let http_routes = self.proxy_registry.get_http_routes();
             let port = self.cfg.vhost_http_port;
+            let cm = self.control_manager.clone();
+            let pr = self.proxy_registry.clone();
 
             tokio::spawn(async move {
-                if let Err(e) = vhost_listener::run_vhost_http_listener(port, http_routes).await {
+                if let Err(e) = vhost_listener::run_vhost_http_listener(port, http_routes, cm, pr).await {
                     tracing::error!(port = port, error = %e, "vhost http listener error");
                 }
             });
@@ -219,9 +234,11 @@ impl Service {
             let tls_cert_file = self.cfg.transport.tls.inner.cert_file.clone();
             let tls_key_file = self.cfg.transport.tls.inner.key_file.clone();
             let tls_ca_file = self.cfg.transport.tls.inner.trusted_ca_file.clone();
+            let cm = self.control_manager.clone();
+            let pr = self.proxy_registry.clone();
 
             tokio::spawn(async move {
-                if let Err(e) = vhost_listener::run_vhost_https_listener(port, http_routes, tls_cert_file, tls_key_file, tls_ca_file).await {
+                if let Err(e) = vhost_listener::run_vhost_https_listener(port, http_routes, tls_cert_file, tls_key_file, tls_ca_file, cm, pr).await {
                     tracing::error!(port = port, error = %e, "vhost https listener error");
                 }
             });
