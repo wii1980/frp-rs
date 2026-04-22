@@ -7,7 +7,7 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-use common::{allocate_port, bin_path, start_echo_server, wait_for_port, TempFiles};
+use common::{allocate_port, bin_path, start_echo_server, wait_for_port, wait_for_proxy_ready, TempFiles};
 
 #[derive(Debug)]
 struct Ports {
@@ -154,8 +154,7 @@ async fn test_stcp_proxy_e2e() {
             .await
             .expect("failed to start frpc_visitor");
 
-    wait_for_port(ports.visitor_port).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    wait_for_proxy_ready(ports.visitor_port, "PROBE\r\n", 10).await;
 
     let visitor_addr = format!("127.0.0.1:{}", ports.visitor_port);
     tracing::info!(visitor_addr = %visitor_addr, "connecting to visitor");
