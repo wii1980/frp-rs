@@ -7,7 +7,6 @@ use tokio::sync::Mutex;
 use anyhow::Result;
 
 use super::quic::QuicConnector;
-use super::yamux::{new_client_session, open_stream, YamuxSession};
 
 /// Trait alias for async read + write streams.
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -159,9 +158,14 @@ impl TlsConnector {
     }
 }
 
+struct ActiveMuxSession {
+    control: tokio_yamux::Control,
+    _join: tokio::task::JoinHandle<()>,
+}
+
 enum YamuxSessionState {
     Uninitialized,
-    Active(Box<YamuxSession<Box<dyn AsyncStream>>>),
+    Active(ActiveMuxSession),
     Closed,
 }
 
@@ -184,6 +188,11 @@ impl YamuxConnector {
 
     /// Connect by opening a new yamux sub-stream (initializing session if needed).
     ///
+    /// A background task is spawned to drive the yamux session (flush frames,
+    /// process incoming data, handle keepalives). Sub-streams are opened via
+    /// the [`tokio_yamux::Control`] handle which communicates with the
+    /// background task through an internal command channel.
+    ///
     /// # Errors
     /// Returns error if the session is closed, or connection/stream open fails.
     pub async fn connect(&self, addr: &str) -> Result<Box<dyn AsyncStream>> {
@@ -193,8 +202,12 @@ impl YamuxConnector {
             YamuxSessionState::Closed => {
                 anyhow::bail!("yamux session is closed");
             }
-            YamuxSessionState::Active(session) => {
-                let stream = open_stream(session).await?;
+            YamuxSessionState::Active(active) => {
+                let stream = active
+                    .control
+                    .open_stream()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("yamux open_stream: {e}"))?;
                 Ok(Box::new(stream) as Box<dyn AsyncStream>)
             }
             YamuxSessionState::Uninitialized => {
@@ -207,9 +220,35 @@ impl YamuxConnector {
                     ..Default::default()
                 };
 
-                let mut session = new_client_session(stream, Some(config));
-                let sub = open_stream(&mut session).await?;
-                *guard = YamuxSessionState::Active(Box::new(session));
+                let session = tokio_yamux::Session::new_client(stream, config);
+                let control = session.control();
+
+                // Spawn a background task to continuously poll the yamux session.
+                // This is required to drive the yamux protocol: flushing outgoing
+                // frames, processing incoming frames, handling keepalives, and
+                // delivering ACKs for SYN (open_stream) requests.
+                let join = tokio::spawn(async move {
+                    use futures_util::StreamExt;
+                    let mut session = session;
+                    while session.next().await.is_some() {}
+                });
+
+                *guard = YamuxSessionState::Active(ActiveMuxSession {
+                    control,
+                    _join: join,
+                });
+                drop(guard);
+
+                // Now that the background task is running, open the first sub-stream.
+                let mut guard = self.inner.lock().await;
+                let YamuxSessionState::Active(ref mut active) = *guard else {
+                    anyhow::bail!("yamux session state changed unexpectedly");
+                };
+                let sub = active
+                    .control
+                    .open_stream()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("yamux open_stream: {e}"))?;
                 Ok(Box::new(sub) as Box<dyn AsyncStream>)
             }
         }
