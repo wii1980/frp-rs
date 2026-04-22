@@ -119,7 +119,7 @@ async fn start_http_server(echo_port: u16) -> anyhow::Result<tokio::task::JoinHa
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_http_proxy_basic() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -160,7 +160,7 @@ async fn test_http_proxy_basic() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_http_proxy_multiple_domains() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -236,7 +236,7 @@ async fn test_http_proxy_multiple_domains() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_http_proxy_with_custom_headers() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 

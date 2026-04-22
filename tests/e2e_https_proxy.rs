@@ -237,7 +237,7 @@ async fn https_get(vhost_port: u16, host: &str) -> (u16, String) {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_https_proxy_basic() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")
@@ -275,7 +275,7 @@ async fn test_https_proxy_basic() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_https_proxy_multiple_domains() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")

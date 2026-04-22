@@ -140,7 +140,7 @@ async fn send_http_request(vhost_port: u16, host: &str) -> Option<String> {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_vhost_exact_domain_routing() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -199,7 +199,7 @@ async fn test_vhost_exact_domain_routing() {
 ///
 /// Domains registered: `sub1.wildcard.com`, `sub2.wildcard.com`, `deep.sub.wildcard.com`
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_vhost_wildcard_domain_routing() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -258,7 +258,7 @@ async fn test_vhost_wildcard_domain_routing() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_vhost_unknown_domain_404() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 

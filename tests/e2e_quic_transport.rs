@@ -117,7 +117,7 @@ remote_port = {proxy}
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_quic_transport_e2e() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")
@@ -178,7 +178,7 @@ async fn test_quic_transport_e2e() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_quic_transport_multiple_roundtrips() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")

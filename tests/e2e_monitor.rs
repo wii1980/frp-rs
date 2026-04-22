@@ -114,7 +114,7 @@ remote_port = {proxy}
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_prometheus_metrics() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -152,7 +152,7 @@ async fn test_prometheus_metrics() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_server_info_endpoint() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -189,7 +189,7 @@ async fn test_server_info_endpoint() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_proxy_stats_endpoint() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -235,7 +235,7 @@ async fn test_proxy_stats_endpoint() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_traffic_statistics() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -277,7 +277,7 @@ async fn test_traffic_statistics() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_health_check_endpoint() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -313,7 +313,7 @@ async fn test_health_check_endpoint() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_unauthenticated_request_rejected() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 

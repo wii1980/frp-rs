@@ -121,7 +121,7 @@ remote_port = {proxy}
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_proxy_connection_reconnect() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -186,7 +186,7 @@ async fn test_proxy_connection_reconnect() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_proxy_failover() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -266,7 +266,7 @@ async fn test_proxy_failover() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_frpc_graceful_shutdown() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -328,7 +328,7 @@ async fn test_frpc_graceful_shutdown() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_network_instability() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 

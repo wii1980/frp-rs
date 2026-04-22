@@ -64,7 +64,7 @@ async fn check_ssh_gateway_port(port: u16) -> bool {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_ssh_tunnel_gateway_basic() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -93,7 +93,7 @@ async fn test_ssh_tunnel_gateway_basic() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_ssh_tunnel_proxy_command() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 

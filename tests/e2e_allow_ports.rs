@@ -81,7 +81,7 @@ remote_port = {remote_port}
 
 /// Proxy with a remote_port that IS in the server's allow_ports list succeeds.
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_allow_ports_in_range() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")
@@ -148,7 +148,7 @@ async fn test_allow_ports_in_range() {
 
 /// Proxy with a remote_port that is NOT in the server's allow_ports list is rejected.
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_allow_ports_out_of_range() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")

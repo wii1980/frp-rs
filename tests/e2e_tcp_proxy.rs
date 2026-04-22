@@ -89,7 +89,7 @@ remote_port = {proxy}
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_tcp_proxy_e2e() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")

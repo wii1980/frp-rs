@@ -199,7 +199,7 @@ async fn assert_echo(proxy_port: u16, message: &str) {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_tcp_mux_proxy_e2e() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")
@@ -235,7 +235,7 @@ async fn test_tcp_mux_proxy_e2e() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_tcp_mux_concurrent_proxies() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")

@@ -129,7 +129,7 @@ bind_port = {visitor_port}
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_stcp_proxy_e2e() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")
@@ -251,7 +251,7 @@ async fn test_stcp_proxy_e2e() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_stcp_wrong_key_rejected() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")

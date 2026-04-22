@@ -97,7 +97,7 @@ local_port = {echo}
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_tcpmux_httpconnect() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -148,7 +148,7 @@ async fn test_tcpmux_httpconnect() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_tcpmux_multiple_proxies_same_port() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 

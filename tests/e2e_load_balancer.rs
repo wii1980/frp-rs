@@ -159,7 +159,7 @@ async fn send_and_receive(proxy_port: u16, msg: &str) -> String {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_load_balancer_group_e2e() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")
@@ -241,7 +241,7 @@ async fn test_load_balancer_group_e2e() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_load_balancer_group_key_mismatch() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info")

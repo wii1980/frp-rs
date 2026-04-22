@@ -219,13 +219,13 @@ async fn run_tls_transport_test(tag: &str, tcp_mux: bool) {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_tls_transport_e2e() {
     run_tls_transport_test("tls_transport_no_mux", false).await;
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_tls_transport_with_mux() {
     run_tls_transport_test("tls_transport_with_mux", true).await;
 }

@@ -60,7 +60,7 @@ log.level = "debug"
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_frpc_store_api() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -98,7 +98,7 @@ async fn test_frpc_store_api() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_frpc_store_reload() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
@@ -137,7 +137,7 @@ async fn test_frpc_store_reload() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_frpc_store_persistence() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 
