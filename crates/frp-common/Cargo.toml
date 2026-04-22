@@ -85,6 +85,7 @@ reqwest = { workspace = true }
 tokio-yamux = { workspace = true }
 futures-util = { workspace = true }
 rand = "0.9"
+base64 = "0.22"
 
 [lints]
 workspace = true
