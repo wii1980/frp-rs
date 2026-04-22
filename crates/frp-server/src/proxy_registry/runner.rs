@@ -202,91 +202,66 @@ pub(super) async fn run_tcp_proxy(
     Ok(())
 }
 
-/// Run a UDP proxy server.
 pub(super) async fn run_udp_proxy(
     name: String,
     listen_addr: String,
-    local_addr: String,
+    run_id: String,
+    cm: Arc<ControlManager>,
     shutdown_tx: broadcast::Sender<()>,
     stats: Arc<ProxyStats>,
 ) -> anyhow::Result<()> {
-    use std::net::SocketAddr;
-
-    let socket = tokio::net::UdpSocket::bind(&listen_addr).await?;
+    let socket = Arc::new(tokio::net::UdpSocket::bind(&listen_addr).await?);
     let mut shutdown_rx = shutdown_tx.subscribe();
-
-    let local_socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
-
-    let max_retries = 5u32;
-    let mut last_err = None;
-    for attempt in 1..=max_retries {
-        match local_socket.connect(&local_addr).await {
-            Ok(()) => {
-                last_err = None;
-                break;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    proxy = %name,
-                    attempt,
-                    max_retries,
-                    error = %e,
-                    "local socket connect failed, retrying"
-                );
-                last_err = Some(e);
-                if attempt < max_retries {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                }
-            }
-        }
-    }
-    if let Some(e) = last_err {
-        return Err(anyhow::anyhow!(
-            "failed to connect local socket to {local_addr} after {max_retries} attempts: {e}"
-        ));
-    }
 
     tracing::info!(
         proxy = %name,
         listen = %listen_addr,
-        target = %local_addr,
-        "udp proxy listening"
+        "udp proxy listening (work-conn mode)"
     );
 
-    let mut client_buf = vec![0u8; 65535];
-    let mut local_buf = vec![0u8; 65535];
-    let mut client_addr: Option<SocketAddr> = None;
+    let mut buf = vec![0u8; 65535];
 
     loop {
         tokio::select! {
-            result = socket.recv_from(&mut client_buf) => {
+            result = socket.recv_from(&mut buf) => {
                 match result {
                     Ok((len, peer_addr)) => {
-                        client_addr = Some(peer_addr);
                         stats.bytes_received.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+                        stats.total_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        stats.active_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-                        if let Err(e) = local_socket.send(&client_buf[..len]).await {
-                            tracing::error!(proxy = %name, error = %e, "send to local failed");
-                        }
+                        let udp_data = buf[..len].to_vec();
+                        let proxy_name = name.clone();
+                        let run_id = run_id.clone();
+                        let cm = cm.clone();
+                        let stats = stats.clone();
+                        let socket = socket.clone();
+
+                        tokio::spawn(async move {
+                            match bridge_udp_over_work_conn(
+                                proxy_name.clone(),
+                                run_id,
+                                cm,
+                                &udp_data,
+                            ).await {
+                                Ok(Some(response_data)) => {
+                                    stats.bytes_sent.fetch_add(response_data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                                    if let Err(e) = socket.send_to(&response_data, peer_addr).await {
+                                        tracing::error!(proxy = %proxy_name, error = %e, "send to client failed");
+                                    }
+                                }
+                                Ok(None) => {
+                                    tracing::debug!(proxy = %proxy_name, "no response data from work conn");
+                                }
+                                Err(e) => {
+                                    tracing::error!(proxy = %proxy_name, error = %e, "udp work-conn bridge error");
+                                }
+                            }
+                            stats.active_connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        });
                     }
                     Err(e) => {
                         tracing::error!(proxy = %name, error = %e, "recv failed");
-                    }
-                }
-            }
-            result = local_socket.recv(&mut local_buf) => {
-                match result {
-                    Ok(len) => {
-                        stats.bytes_sent.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
-
-                        if let Some(addr) = client_addr {
-                            if let Err(e) = socket.send_to(&local_buf[..len], addr).await {
-                                tracing::error!(proxy = %name, error = %e, "send to client failed");
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(proxy = %name, error = %e, "recv from local failed");
                     }
                 }
             }
@@ -299,6 +274,53 @@ pub(super) async fn run_udp_proxy(
 
     tracing::info!(proxy = %name, "udp proxy stopped");
     Ok(())
+}
+
+async fn bridge_udp_over_work_conn(
+    proxy_name: String,
+    run_id: String,
+    cm: Arc<ControlManager>,
+    udp_data: &[u8],
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let control = cm
+        .get(&run_id)
+        .ok_or_else(|| anyhow::anyhow!("control not found for run_id {run_id}"))?;
+
+    let (work_conn_rx, request_result) = {
+        let ctrl = control.read().await;
+        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
+    };
+    request_result.map_err(|e| anyhow::anyhow!("failed to request work conn: {e}"))?;
+
+    let mut work_conn = {
+        let mut rx = work_conn_rx.lock().await;
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(conn)) => conn,
+            Ok(None) => anyhow::bail!("work conn channel closed"),
+            Err(_) => anyhow::bail!("timed out waiting for work conn"),
+        }
+    };
+
+    let start = msg::StartWorkConn {
+        proxy_name: Some(proxy_name.clone()),
+        src_addr: None,
+        dst_addr: None,
+        src_port: None,
+        dst_port: None,
+        error: None,
+    };
+    msg::write_msg(&mut work_conn, msg::TYPE_START_WORK_CONN, &start).await?;
+
+    let udp_packet = msg::UdpPacket {
+        content: Some(udp_data.to_vec()),
+        local_addr: None,
+        remote_addr: None,
+    };
+    msg::write_msg(&mut work_conn, msg::TYPE_UDP_PACKET, &udp_packet).await?;
+
+    let response: msg::UdpPacket = msg::read_msg(&mut work_conn).await?;
+
+    Ok(response.content)
 }
 
 /// Run an HTTP proxy server.

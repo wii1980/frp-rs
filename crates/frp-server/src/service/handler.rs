@@ -853,6 +853,8 @@ async fn handle_new_proxy(
                     local_ip,
                     local_port,
                     remote_port,
+                    run_id.to_string(),
+                    cm.clone(),
                 ).await
             }
             "http" => {

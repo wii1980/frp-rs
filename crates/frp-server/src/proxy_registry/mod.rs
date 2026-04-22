@@ -187,10 +187,6 @@ impl ProxyRegistry {
         Ok(())
     }
 
-    /// Register and start a UDP proxy.
-    ///
-    /// # Errors
-    /// Returns error if proxy already exists or port binding fails.
     #[allow(clippy::missing_errors_doc)]
     pub async fn register_udp_proxy(
         &self,
@@ -198,11 +194,12 @@ impl ProxyRegistry {
         local_ip: String,
         local_port: i32,
         remote_port: i32,
+        run_id: String,
+        cm: Arc<ControlManager>,
     ) -> anyhow::Result<()> {
         let proxy_name = name.clone();
         let proxy_name_for_log = proxy_name.clone();
 
-        // Check if proxy already exists
         if self.proxies.contains_key(&proxy_name) {
             anyhow::bail!("proxy {proxy_name} already exists");
         }
@@ -221,21 +218,18 @@ impl ProxyRegistry {
             use_encryption: false,
             use_compression: false,
             auth_token: String::new(),
-            run_id: None,
+            run_id: Some(run_id.clone()),
             shutdown_tx: shutdown_tx.clone(),
         };
 
-        // Store the runtime
         self.proxies.insert(proxy_name.clone(), runtime);
 
-        // Spawn the UDP proxy task
-        let local_addr = format!("{local_ip}:{local_port}");
         let listen_addr = format!("0.0.0.0:{remote_port}");
         let proxy_name_for_spawn = proxy_name_for_log.clone();
         let proxy_name_for_error = proxy_name_for_log.clone();
 
         tokio::spawn(async move {
-            if let Err(e) = runner::run_udp_proxy(proxy_name_for_spawn, listen_addr, local_addr, shutdown_tx, stats).await {
+            if let Err(e) = runner::run_udp_proxy(proxy_name_for_spawn, listen_addr, run_id, cm, shutdown_tx, stats).await {
                 tracing::error!(proxy = %proxy_name_for_error, error = %e, "udp proxy error");
             }
         });
