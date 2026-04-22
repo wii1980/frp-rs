@@ -61,6 +61,7 @@ async fn start_frpc(tag: &str, ports: &Ports, _tmp: &mut TempFiles) -> anyhow::R
 server_addr = "127.0.0.1"
 server_port = {frps}
 transport.tcp_mux = false
+transport.tls.enable = false
 log.level = "debug"
 
 [[proxies]]
