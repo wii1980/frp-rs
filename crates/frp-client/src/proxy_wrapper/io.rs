@@ -1,5 +1,7 @@
 use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter, SnappyReader, SnappyWriter};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
+
+const BUF_CAPACITY: usize = 64 * 1024;
 
 /// Treat these IO error kinds as a normal peer-closed outcome rather than a
 /// failure. Both sides closing at slightly different moments (e.g. RST after
@@ -57,8 +59,8 @@ where
 {
     // Stream A (work connection) gets encryption/compression.
     let (a_reader, a_writer) = tokio::io::split(a);
-    let mut a_reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(a_reader);
-    let mut a_writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(a_writer);
+    let mut a_reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(BufReader::with_capacity(BUF_CAPACITY, a_reader));
+    let mut a_writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(BufWriter::with_capacity(BUF_CAPACITY, a_writer));
 
     if use_encryption {
         if let Some(token) = encryption_token {
@@ -123,8 +125,8 @@ where
     B: AsyncRead + AsyncWrite + Unpin + Send,
 {
     // Only wrap the work connection halves — local service stays plaintext.
-    let mut read_half: Box<dyn AsyncRead + Unpin + Send> = Box::new(read_half);
-    let mut write_half: Box<dyn AsyncWrite + Unpin + Send> = Box::new(write_half);
+    let mut read_half: Box<dyn AsyncRead + Unpin + Send> = Box::new(BufReader::with_capacity(BUF_CAPACITY, read_half));
+    let mut write_half: Box<dyn AsyncWrite + Unpin + Send> = Box::new(BufWriter::with_capacity(BUF_CAPACITY, write_half));
 
     if use_encryption {
         if let Some(token) = encryption_token {

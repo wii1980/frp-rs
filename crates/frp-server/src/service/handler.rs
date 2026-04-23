@@ -276,7 +276,7 @@ async fn run_yamux_session(
     vhost_https_port: u16,
     token: String,
 ) -> anyhow::Result<()> {
-    let mut session = frp_common::transport::yamux::new_server_session(stream, None);
+    let mut session = frp_common::transport::yamux::new_server_session(stream, Some(frp_common::transport::yamux::new_config()));
 
     tracing::debug!("yamux server session created");
 

@@ -1,9 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
 use tokio::sync::broadcast;
 
 use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter, SnappyReader, SnappyWriter};
+
+const BUF_CAPACITY: usize = 64 * 1024;
 
 /// Bidirectional data copy between two streams.
 ///
@@ -72,8 +74,8 @@ where
 
     // Stream B (work connection) gets encryption/compression wrappers.
     let (b_reader, b_writer) = tokio::io::split(b);
-    let mut b_reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(b_reader);
-    let mut b_writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(b_writer);
+    let mut b_reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(BufReader::with_capacity(BUF_CAPACITY, b_reader));
+    let mut b_writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(BufWriter::with_capacity(BUF_CAPACITY, b_writer));
 
     if use_encryption {
         if let Some(token) = encryption_token {
