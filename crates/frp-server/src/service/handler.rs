@@ -10,7 +10,7 @@ use crate::control::OutMsg;
 use crate::control_manager::ControlManager;
 use crate::nat_hole::NatHoleCoordinator;
 use crate::port_manager::PortManager;
-use crate::proxy::join;
+use crate::proxy::{join, join_with_options};
 use crate::proxy_registry::ProxyRegistry;
 
 /// Route a stream based on its first byte (work conn, visitor conn, or control).
@@ -75,13 +75,14 @@ where
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_stcp_visitor_connection_tls<S>(
     mut visitor_stream: S,
     cm: Arc<ControlManager>,
     pr: Arc<ProxyRegistry>,
 ) -> anyhow::Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let (msg_type, payload) = msg::read_raw(&mut visitor_stream).await?;
     if msg_type != msg::TYPE_NEW_VISITOR_CONN {
@@ -184,7 +185,19 @@ where
     msg::write_msg(&mut work_conn, msg::TYPE_START_WORK_CONN, &start).await?;
 
     tracing::debug!(proxy = %proxy_name, "bridging TLS STCP visitor<->work conn");
-    if let Err(e) = join(visitor_stream, work_conn).await {
+
+    let (use_enc, use_comp, enc_token) = pr
+        .get(&proxy_name)
+        .map(|p| (p.use_encryption, p.use_compression, p.auth_token.clone()))
+        .unwrap_or_default();
+
+    let bridge_result = if use_enc || use_comp {
+        join_with_options(visitor_stream, work_conn, use_enc, use_comp, Some(enc_token.as_str())).await
+    } else {
+        join(visitor_stream, work_conn).await
+    };
+
+    if let Err(e) = bridge_result {
         tracing::debug!(proxy = %proxy_name, error = %e, "TLS STCP visitor join ended");
     }
     Ok(())
@@ -451,6 +464,7 @@ async fn handle_incoming_work_conn(
 /// The visitor sends [`msg::NewVisitorConn`] on a fresh connection. We look
 /// up the proxy by name to find the owning control, request a work connection,
 /// then bridge the visitor stream with the work connection.
+#[allow(clippy::too_many_lines)]
 async fn handle_stcp_visitor_connection(
     mut visitor_stream: tokio::net::TcpStream,
     cm: Arc<ControlManager>,
@@ -557,7 +571,19 @@ async fn handle_stcp_visitor_connection(
     msg::write_msg(&mut work_conn, msg::TYPE_START_WORK_CONN, &start).await?;
 
     tracing::debug!(proxy = %proxy_name, "bridging STCP visitor<->work conn");
-    if let Err(e) = join(visitor_stream, work_conn).await {
+
+    let (use_enc, use_comp, enc_token) = pr
+        .get(&proxy_name)
+        .map(|p| (p.use_encryption, p.use_compression, p.auth_token.clone()))
+        .unwrap_or_default();
+
+    let bridge_result = if use_enc || use_comp {
+        join_with_options(visitor_stream, work_conn, use_enc, use_comp, Some(enc_token.as_str())).await
+    } else {
+        join(visitor_stream, work_conn).await
+    };
+
+    if let Err(e) = bridge_result {
         tracing::debug!(proxy = %proxy_name, error = %e, "STCP visitor join ended");
     }
     Ok(())
