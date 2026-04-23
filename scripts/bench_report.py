@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""FRP-RS Benchmark Chart Generator
-
-Generates graphical performance comparison charts from benchmark JSON results.
-
-Usage:
-    python3 scripts/bench_report.py results.json                     # Generate all charts
-    python3 scripts/bench_report.py results.json --output-dir charts/ # Custom output directory
-    python3 scripts/bench_report.py results.json --chart throughput   # Specific chart only
-
-Charts generated:
-    1. throughput_comparison.png  - TCP/UDP/TLS/Yamux throughput Rust vs Go (bar chart)
-    2. concurrent_scaling.png     - Connection scaling comparison (line chart)
-    3. latency_comparison.png     - Connection latency p50/p95/p99 (grouped bar chart)
-    4. transport_overhead.png     - Encryption/compression overhead (stacked bar chart)
-    5. summary_dashboard.png      - Combined dashboard with all metrics
-"""
 
 import argparse
 import json
@@ -86,6 +70,19 @@ def load_results(path: str) -> dict:
         return json.load(f)
 
 
+def has_go_data(metrics: dict) -> bool:
+    for category in metrics.values():
+        for bench, impls in category.items():
+            if isinstance(impls, dict) and "go" in impls:
+                val = impls["go"]
+                if isinstance(val, (int, float)) and val > 0:
+                    return True
+                if isinstance(val, dict):
+                    if val.get("rate", 0) > 0 or val.get("p50", 0) > 0:
+                        return True
+    return False
+
+
 def extract_metrics(data: dict) -> dict:
     metrics = {
         "throughput": defaultdict(dict),
@@ -126,6 +123,42 @@ def extract_metrics(data: dict) -> dict:
     return metrics
 
 
+def _annotate_bars(ax, bars):
+    for bar in bars:
+        h = bar.get_height()
+        if h > 0:
+            ax.annotate(f'{h:.1f}',
+                        xy=(bar.get_x() + bar.get_width() / 2, h),
+                        xytext=(0, 3), textcoords="offset points",
+                        ha='center', va='bottom', fontsize=8)
+
+
+def _draw_grouped_bars(ax, labels, rust_vals, go_vals, title, ylabel="Throughput (MB/s)"):
+    x = np.arange(len(labels))
+    has_go = any(v > 0 for v in go_vals)
+
+    if has_go:
+        width = 0.35
+        bars_r = ax.bar(x - width / 2, rust_vals, width, color=STYLE["rust_color"],
+                        label=STYLE["rust_label"], edgecolor="white", linewidth=0.5)
+        bars_g = ax.bar(x + width / 2, go_vals, width, color=STYLE["go_color"],
+                        label=STYLE["go_label"], edgecolor="white", linewidth=0.5)
+        _annotate_bars(ax, bars_r)
+        _annotate_bars(ax, bars_g)
+        ax.set_title(f"{title}: Rust vs Go")
+        ax.legend(loc="upper right")
+    else:
+        bars_r = ax.bar(x, rust_vals, 0.5, color=STYLE["rust_color"],
+                        label=STYLE["rust_label"], edgecolor="white", linewidth=0.5)
+        _annotate_bars(ax, bars_r)
+        ax.set_title(title)
+        ax.legend(loc="upper right")
+
+    ax.set_ylabel(ylabel)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=30, ha="right")
+
+
 def chart_throughput_comparison(metrics: dict, output_dir: Path):
     throughput = metrics["throughput"]
     if not throughput:
@@ -137,10 +170,10 @@ def chart_throughput_comparison(metrics: dict, output_dir: Path):
         "perf_tcp_throughput_go_10mb": "TCP 10MB",
         "perf_tcp_throughput_rust_100mb": "TCP 100MB",
         "perf_tcp_throughput_go_100mb": "TCP 100MB",
-        "perf_yamux_throughput_rust": "Yamux 10MB",
-        "perf_yamux_throughput_go": "Yamux 10MB",
-        "perf_tls_throughput_rust": "TLS 10MB",
-        "perf_tls_throughput_go": "TLS 10MB",
+        "perf_yamux_throughput_rust": "Yamux",
+        "perf_yamux_throughput_go": "Yamux",
+        "perf_tls_throughput_rust": "TLS",
+        "perf_tls_throughput_go": "TLS",
     }
 
     scenarios = defaultdict(dict)
@@ -154,7 +187,7 @@ def chart_throughput_comparison(metrics: dict, output_dir: Path):
     if not scenarios:
         for bench, impls in throughput.items():
             base = bench.replace("_rust", "").replace("_go", "")
-            label = base.replace("perf_", "").replace("_", " ").title()
+            label = base.replace("perf_", "").replace("stress_", "").replace("_", " ").title()
             scenarios[label].update(impls)
 
     if not scenarios:
@@ -165,33 +198,8 @@ def chart_throughput_comparison(metrics: dict, output_dir: Path):
     rust_vals = [s[1].get("rust", 0) for s in sorted_scenarios]
     go_vals = [s[1].get("go", 0) for s in sorted_scenarios]
 
-    x = np.arange(len(labels))
-    width = 0.35
-
     fig, ax = plt.subplots(figsize=(max(10, len(labels) * 2), 7))
-    bars_rust = ax.bar(x - width / 2, rust_vals, width, label=STYLE["rust_label"],
-                       color=STYLE["rust_color"], edgecolor="white", linewidth=0.5)
-    bars_go = ax.bar(x + width / 2, go_vals, width, label=STYLE["go_label"],
-                     color=STYLE["go_color"], edgecolor="white", linewidth=0.5)
-
-    for bar in bars_rust:
-        if bar.get_height() > 0:
-            ax.annotate(f'{bar.get_height():.1f}',
-                       xy=(bar.get_x() + bar.get_width() / 2, bar.get_height()),
-                       xytext=(0, 3), textcoords="offset points",
-                       ha='center', va='bottom', fontsize=8)
-    for bar in bars_go:
-        if bar.get_height() > 0:
-            ax.annotate(f'{bar.get_height():.1f}',
-                       xy=(bar.get_x() + bar.get_width() / 2, bar.get_height()),
-                       xytext=(0, 3), textcoords="offset points",
-                       ha='center', va='bottom', fontsize=8)
-
-    ax.set_ylabel("Throughput (MB/s)")
-    ax.set_title("Throughput Comparison: Rust (frp-rs) vs Go (frp)")
-    ax.set_xticks(x)
-    ax.set_xticklabels(labels, rotation=30, ha="right")
-    ax.legend(loc="upper right")
+    _draw_grouped_bars(ax, labels, rust_vals, go_vals, "Throughput Comparison")
 
     fig.tight_layout()
     path = output_dir / "throughput_comparison.png"
@@ -221,6 +229,7 @@ def chart_concurrent_scaling(metrics: dict, output_dir: Path):
     if not rust_data and not go_data:
         return
 
+    has_go = bool(go_data)
     all_ns = sorted(set(list(rust_data.keys()) + list(go_data.keys())))
 
     fig, ax = plt.subplots(figsize=(10, 6))
@@ -230,7 +239,7 @@ def chart_concurrent_scaling(metrics: dict, output_dir: Path):
         ax.plot(ns_r, [rust_data[n] for n in ns_r], "o-",
                 color=STYLE["rust_color"], label=STYLE["rust_label"],
                 linewidth=2, markersize=8)
-    if go_data:
+    if has_go:
         ns_g = sorted(go_data.keys())
         ax.plot(ns_g, [go_data[n] for n in ns_g], "s-",
                 color=STYLE["go_color"], label=STYLE["go_label"],
@@ -238,7 +247,7 @@ def chart_concurrent_scaling(metrics: dict, output_dir: Path):
 
     ax.set_xlabel("Concurrent Connections")
     ax.set_ylabel("Connection Rate (conn/s)")
-    ax.set_title("Connection Scaling: Rust vs Go")
+    ax.set_title("Connection Scaling: Rust vs Go" if has_go else "Connection Scaling")
     ax.set_xticks(all_ns)
     ax.legend(loc="upper left")
     ax.set_xscale("log")
@@ -272,21 +281,27 @@ def chart_latency_comparison(metrics: dict, output_dir: Path):
     percentiles = ["p50", "p95", "p99"]
     n_bars = len(percentiles)
 
+    has_go = any("go" in impls for _, impls in sorted_groups)
+
     fig, axes = plt.subplots(1, n_groups, figsize=(max(12, n_groups * 4), 7), squeeze=False)
     axes = axes[0]
 
     for idx, (label, impls) in enumerate(sorted_groups):
         ax = axes[idx]
         x = np.arange(n_bars)
-        width = 0.35
 
         rust_vals = [impls.get("rust", {}).get(p, 0) / 1000.0 for p in percentiles]
         go_vals = [impls.get("go", {}).get(p, 0) / 1000.0 for p in percentiles]
 
-        ax.bar(x - width / 2, rust_vals, width, color=STYLE["rust_color"],
-               label=STYLE["rust_label"], edgecolor="white", linewidth=0.5)
-        ax.bar(x + width / 2, go_vals, width, color=STYLE["go_color"],
-               label=STYLE["go_label"], edgecolor="white", linewidth=0.5)
+        if has_go:
+            width = 0.35
+            ax.bar(x - width / 2, rust_vals, width, color=STYLE["rust_color"],
+                   label=STYLE["rust_label"], edgecolor="white", linewidth=0.5)
+            ax.bar(x + width / 2, go_vals, width, color=STYLE["go_color"],
+                   label=STYLE["go_label"], edgecolor="white", linewidth=0.5)
+        else:
+            ax.bar(x, rust_vals, 0.5, color=STYLE["rust_color"],
+                   label=STYLE["rust_label"], edgecolor="white", linewidth=0.5)
 
         ax.set_xticks(x)
         ax.set_xticklabels(["p50", "p95", "p99"])
@@ -294,7 +309,8 @@ def chart_latency_comparison(metrics: dict, output_dir: Path):
         ax.set_title(label, fontsize=10)
 
     axes[0].legend(loc="upper left", fontsize=8)
-    fig.suptitle("Latency Comparison: Rust vs Go", fontsize=14, y=1.02)
+    fig.suptitle("Latency Comparison: Rust vs Go" if has_go else "Latency Comparison",
+                 fontsize=14, y=1.02)
     fig.tight_layout()
     path = output_dir / "latency_comparison.png"
     fig.savefig(path, dpi=STYLE["dpi"], bbox_inches="tight")
@@ -333,12 +349,10 @@ def chart_transport_overhead(metrics: dict, output_dir: Path):
 
         for bench, impls in throughput.items():
             for impl, mbps in impls.items():
-                if impl == "rust" and (bench == rust_key or bench.startswith(prefix) and impl == "rust"):
-                    if "tls" in cat_name.lower() or "yamux" in cat_name.lower() or "encrypt" in cat_name.lower() or "compress" in cat_name.lower() or "tcp" in cat_name.lower():
-                        rust_mbps = mbps
-                if impl == "go" and (bench == go_key or bench.startswith(prefix) and impl == "go"):
-                    if "tls" in cat_name.lower() or "yamux" in cat_name.lower() or "encrypt" in cat_name.lower() or "compress" in cat_name.lower() or "tcp" in cat_name.lower():
-                        go_mbps = mbps
+                if impl == "rust" and bench.startswith(prefix) and impl == "rust":
+                    rust_mbps = mbps
+                if impl == "go" and bench.startswith(prefix) and impl == "go":
+                    go_mbps = mbps
 
         if rust_mbps is not None or go_mbps is not None:
             labels.append(cat_name)
@@ -349,15 +363,11 @@ def chart_transport_overhead(metrics: dict, output_dir: Path):
         for bench, impls in throughput.items():
             base = bench.replace("_rust", "").replace("_go", "")
             base = base.replace("_10mb", "").replace("_100mb", "")
-            if base not in [l.replace(" ", "").lower() for l in labels]:
-                labels.append(base.replace("perf_", "").replace("_", " ").title())
-
-        for bench, impls in throughput.items():
-            base = bench.replace("_rust", "").replace("_go", "")
-            base = base.replace("_10mb", "").replace("_100mb", "").replace("perf_", "")
-            label = base.replace("_", " ").title()
+            label = base.replace("perf_", "").replace("stress_", "").replace("_", " ").title()
             if label not in labels:
-                continue
+                labels.append(label)
+                rust_vals.append(0)
+                go_vals.append(0)
             idx = labels.index(label)
             for impl, mbps in impls.items():
                 if impl == "rust":
@@ -368,20 +378,8 @@ def chart_transport_overhead(metrics: dict, output_dir: Path):
     if not labels:
         return
 
-    x = np.arange(len(labels))
-    width = 0.35
-
     fig, ax = plt.subplots(figsize=(max(10, len(labels) * 2), 7))
-    ax.bar(x - width / 2, rust_vals, width, color=STYLE["rust_color"],
-           label=STYLE["rust_label"], edgecolor="white", linewidth=0.5)
-    ax.bar(x + width / 2, go_vals, width, color=STYLE["go_color"],
-           label=STYLE["go_label"], edgecolor="white", linewidth=0.5)
-
-    ax.set_ylabel("Throughput (MB/s)")
-    ax.set_title("Transport Feature Overhead: Rust vs Go")
-    ax.set_xticks(x)
-    ax.set_xticklabels(labels, rotation=30, ha="right")
-    ax.legend(loc="upper right")
+    _draw_grouped_bars(ax, labels, rust_vals, go_vals, "Transport Feature Overhead")
 
     fig.tight_layout()
     path = output_dir / "transport_overhead.png"
@@ -391,7 +389,6 @@ def chart_transport_overhead(metrics: dict, output_dir: Path):
 
 
 def _normalize_group_key(bench: str) -> str:
-    """将 benchmark 名归一化为分组 key，去掉 _rust/_go/_10mb/_100mb 等后缀"""
     return (bench
             .replace("_rust", "").replace("_go", "")
             .replace("_10mb", "").replace("_100mb", "")
@@ -400,35 +397,33 @@ def _normalize_group_key(bench: str) -> str:
 
 
 def chart_summary_dashboard(metrics: dict, output_dir: Path):
-    fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+    go_present = has_go_data(metrics)
 
+    fig, axes = plt.subplots(2, 2, figsize=(16, 12))
     ax1, ax2, ax3, ax4 = axes.flatten()
 
-    # Panel 1: Throughput（按归一化名称分组 Rust/Go）
+    # Panel 1: Throughput
     throughput = metrics["throughput"]
     if throughput:
-        grouped = defaultdict(lambda: {"rust": 0, "go": 0})
-        for bench, impls in sorted(throughput.items()):
-            base = _normalize_group_key(bench)
-            for impl, mbps in impls.items():
-                grouped[base][impl] = mbps
-
-        # 仅展示有 perf 对比数据的条目（过滤掉 stress-only）
-        perf_grouped = {}
+        perf_grouped = defaultdict(lambda: {"rust": 0, "go": 0})
         for bench, impls in sorted(throughput.items()):
             if bench.startswith("perf_"):
                 base = _normalize_group_key(bench)
-                if base not in perf_grouped:
-                    perf_grouped[base] = grouped[base]
+                for impl, mbps in impls.items():
+                    perf_grouped[base][impl] = mbps
 
         labels = list(perf_grouped.keys())
         rust_vals = [perf_grouped[l].get("rust", 0) for l in labels]
         go_vals = [perf_grouped[l].get("go", 0) for l in labels]
 
         x = np.arange(len(labels))
-        width = 0.35
-        ax1.bar(x - width / 2, rust_vals, width, color=STYLE["rust_color"], label="Rust")
-        ax1.bar(x + width / 2, go_vals, width, color=STYLE["go_color"], label="Go")
+        if go_present:
+            width = 0.35
+            ax1.bar(x - width / 2, rust_vals, width, color=STYLE["rust_color"], label="Rust")
+            ax1.bar(x + width / 2, go_vals, width, color=STYLE["go_color"], label="Go")
+        else:
+            ax1.bar(x, rust_vals, 0.5, color=STYLE["rust_color"], label="Rust")
+
         ax1.set_xticks(x)
         ax1.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
         ax1.set_ylabel("MB/s")
@@ -483,16 +478,19 @@ def chart_summary_dashboard(metrics: dict, output_dir: Path):
                 go_p50.append(impls.get("go", {}).get("p50", 0) / 1000.0)
 
         x = np.arange(len(labels))
-        width = 0.35
-        ax3.bar(x - width / 2, rust_p50, width, color=STYLE["rust_color"], label="Rust")
-        ax3.bar(x + width / 2, go_p50, width, color=STYLE["go_color"], label="Go")
+        if go_present:
+            width = 0.35
+            ax3.bar(x - width / 2, rust_p50, width, color=STYLE["rust_color"], label="Rust")
+            ax3.bar(x + width / 2, go_p50, width, color=STYLE["go_color"], label="Go")
+        else:
+            ax3.bar(x, rust_p50, 0.5, color=STYLE["rust_color"], label="Rust")
         ax3.set_xticks(x)
         ax3.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
         ax3.set_ylabel("ms")
         ax3.set_title("Latency (p50)")
         ax3.legend(fontsize=8)
 
-    # Panel 4: Summary table（按归一化名称分组，一行显示 Rust+Go）
+    # Panel 4: Summary table
     ax4.axis("off")
     table_data = []
     throughput = metrics["throughput"]
@@ -505,15 +503,19 @@ def chart_summary_dashboard(metrics: dict, output_dir: Path):
         for impl, mbps in impls.items():
             grouped_table[base][impl] = mbps
 
+    col_labels = ["Benchmark", "Rust", "Go", "Delta"] if go_present else ["Benchmark", "Rust (MB/s)"]
     for base, vals in sorted(grouped_table.items()):
         rust_v = vals.get("rust", 0)
         go_v = vals.get("go", 0)
-        delta = ((rust_v - go_v) / go_v * 100) if go_v > 0 else 0
-        table_data.append([base, f"{rust_v:.1f}", f"{go_v:.1f}", f"{delta:+.1f}%"])
+        if go_present:
+            delta = ((rust_v - go_v) / go_v * 100) if go_v > 0 else 0
+            table_data.append([base, f"{rust_v:.1f}", f"{go_v:.1f}", f"{delta:+.1f}%"])
+        else:
+            table_data.append([base, f"{rust_v:.1f}"])
 
     if table_data:
         tbl = ax4.table(cellText=table_data,
-                        colLabels=["Benchmark", "Rust", "Go", "Delta"],
+                        colLabels=col_labels,
                         loc="center",
                         cellLoc="center")
         tbl.auto_set_font_size(False)
@@ -521,7 +523,10 @@ def chart_summary_dashboard(metrics: dict, output_dir: Path):
         tbl.scale(1, 1.3)
         ax4.set_title("Summary", fontsize=12, pad=20)
 
-    fig.suptitle("FRP-RS Performance Benchmark Dashboard\nRust (frp-rs) vs Go (frp)", fontsize=16, y=0.98)
+    fig.suptitle(
+        "FRP-RS Performance Benchmark Dashboard\nRust (frp-rs) vs Go (frp)" if go_present
+        else "FRP-RS Performance Benchmark Dashboard",
+        fontsize=16, y=0.98)
     fig.tight_layout(rect=[0, 0, 1, 0.95])
 
     path = output_dir / "summary_dashboard.png"

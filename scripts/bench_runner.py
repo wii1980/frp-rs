@@ -343,23 +343,50 @@ class BenchRunner:
                 elif impl == "go":
                     go_results.setdefault(bench, []).append(item)
 
-            all_benches = sorted(set(list(rust_results.keys()) + list(go_results.keys())))
-            for bench in all_benches:
-                rust_data = rust_results.get(bench, [])
-                go_data = go_results.get(bench, [])
+            def primary_metric(data_list):
+                merged = {}
+                for d in data_list:
+                    merged.update(d)
+                for key in ["throughput_mbps", "rate_per_sec", "connections_per_sec",
+                            "mean_us", "latency_ms", "packet_loss_percent"]:
+                    if key in merged:
+                        return merged[key], key
+                return 0.0, "unknown"
 
-                if rust_data and go_data:
-                    r_throughput = rust_data[0].get("throughput_mbps", 0)
-                    g_throughput = go_data[0].get("throughput_mbps", 0)
-                    delta = ((r_throughput - g_throughput) / g_throughput * 100) if g_throughput > 0 else 0
-                    sign = "+" if delta >= 0 else ""
-                    print(f"  {bench:.<40} Rust: {r_throughput:.2f}  Go: {g_throughput:.2f}  ({sign}{delta:.1f}%)")
-                elif rust_data:
-                    r_throughput = rust_data[0].get("throughput_mbps", 0)
-                    print(f"  {bench:.<40} Rust: {r_throughput:.2f}  Go: N/A")
-                elif go_data:
-                    g_throughput = go_data[0].get("throughput_mbps", 0)
-                    print(f"  {bench:.<40} Rust: N/A  Go: {g_throughput:.2f}")
+            def normalize_bench(name):
+                return name.replace("_rust_", "_").replace("_go_", "_").removesuffix("_rust").removesuffix("_go")
+
+            norm_map = {}
+            for bench in set(list(rust_results.keys()) + list(go_results.keys())):
+                key = normalize_bench(bench)
+                norm_map.setdefault(key, {"rust": [], "go": []})
+                if bench in rust_results:
+                    norm_map[key]["rust"].extend(rust_results[bench])
+                if bench in go_results:
+                    norm_map[key]["go"].extend(go_results[bench])
+
+            for bench in sorted(norm_map.keys()):
+                rd = norm_map[bench]["rust"]
+                gd = norm_map[bench]["go"]
+
+                if rd and gd:
+                    r_val, r_unit = primary_metric(rd)
+                    g_val, g_unit = primary_metric(gd)
+                    unit_hint = f"({r_unit})" if r_unit != "throughput_mbps" else ""
+                    if g_val > 0:
+                        delta = (r_val - g_val) / g_val * 100
+                        sign = "+" if delta >= 0 else ""
+                        print(f"  {bench + ' ' + unit_hint:.<50} Rust: {r_val:>10.2f}  Go: {g_val:>10.2f}  ({sign}{delta:.1f}%)")
+                    else:
+                        print(f"  {bench + ' ' + unit_hint:.<50} Rust: {r_val:>10.2f}  Go: {g_val:>10.2f}")
+                elif rd:
+                    r_val, r_unit = primary_metric(rd)
+                    unit_hint = f"({r_unit})" if r_unit != "throughput_mbps" else ""
+                    print(f"  {bench + ' ' + unit_hint:.<50} Rust: {r_val:>10.2f}  Go: N/A")
+                elif gd:
+                    g_val, g_unit = primary_metric(gd)
+                    unit_hint = f"({g_unit})" if g_unit != "throughput_mbps" else ""
+                    print(f"  {bench + ' ' + unit_hint:.<50} Rust: N/A  Go: {g_val:>10.2f}")
 
             print(f"  {'─'*56}")
 
