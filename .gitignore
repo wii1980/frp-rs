@@ -7,3 +7,4 @@ Cargo.lock
 /*.toml
 e2e-report.html
 .bench-results
+session-*.md
