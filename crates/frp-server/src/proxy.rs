@@ -6,6 +6,7 @@ use tokio::sync::broadcast;
 use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter, SnappyReader, SnappyWriter};
 
 const BUF_CAPACITY: usize = 64 * 1024;
+const COPY_BUF_SIZE: usize = 64 * 1024;
 
 /// Bidirectional data copy between two streams.
 ///
@@ -23,7 +24,7 @@ where
 {
     let mut a = a;
     let mut b = b;
-    match tokio::io::copy_bidirectional(&mut a, &mut b).await {
+    match tokio::io::copy_bidirectional_with_sizes(&mut a, &mut b, COPY_BUF_SIZE, COPY_BUF_SIZE).await {
         Ok(_) => Ok(()),
         Err(e) if matches!(
             e.kind(),
@@ -72,28 +73,55 @@ where
     let (a_reader, a_writer) = tokio::io::split(a);
     let mut a_joined = tokio::io::join(a_reader, a_writer);
 
-    // Stream B (work connection) gets encryption/compression wrappers.
     let (b_reader, b_writer) = tokio::io::split(b);
-    let mut b_reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(BufReader::with_capacity(BUF_CAPACITY, b_reader));
-    let mut b_writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(BufWriter::with_capacity(BUF_CAPACITY, b_writer));
 
-    if use_encryption {
-        if let Some(token) = encryption_token {
-            b_reader = Box::new(GoCompatCryptoReader::new(b_reader, token));
-            b_writer = Box::new(GoCompatCryptoWriter::new(b_writer, token));
-        } else {
-            tracing::warn!("encryption enabled but no token provided, skipping");
+    let b_reader: Box<dyn AsyncRead + Unpin + Send> = if use_compression {
+        let mut br: Box<dyn AsyncRead + Unpin + Send> = Box::new(BufReader::with_capacity(BUF_CAPACITY, b_reader));
+        if use_encryption {
+            if let Some(token) = encryption_token {
+                br = Box::new(GoCompatCryptoReader::new(br, token));
+            } else {
+                tracing::warn!("encryption enabled but no token provided, skipping");
+            }
         }
-    }
+        Box::new(SnappyReader::new(br))
+    } else {
+        let mut br: Box<dyn AsyncRead + Unpin + Send> = Box::new(BufReader::with_capacity(BUF_CAPACITY, b_reader));
+        if use_encryption {
+            if let Some(token) = encryption_token {
+                br = Box::new(GoCompatCryptoReader::new(br, token));
+            } else {
+                tracing::warn!("encryption enabled but no token provided, skipping");
+            }
+        }
+        br
+    };
 
-    if use_compression {
-        b_reader = Box::new(SnappyReader::new(b_reader));
-        b_writer = Box::new(SnappyWriter::new(b_writer));
-    }
+    let b_writer: Box<dyn AsyncWrite + Unpin + Send> = if use_compression {
+        let mut bw: Box<dyn AsyncWrite + Unpin + Send> = Box::new(BufWriter::with_capacity(BUF_CAPACITY, b_writer));
+        if use_encryption {
+            if let Some(token) = encryption_token {
+                bw = Box::new(GoCompatCryptoWriter::new(bw, token));
+            } else {
+                tracing::warn!("encryption enabled but no token provided, skipping");
+            }
+        }
+        Box::new(SnappyWriter::new(bw))
+    } else {
+        let mut bw: Box<dyn AsyncWrite + Unpin + Send> = Box::new(BufWriter::with_capacity(BUF_CAPACITY, b_writer));
+        if use_encryption {
+            if let Some(token) = encryption_token {
+                bw = Box::new(GoCompatCryptoWriter::new(bw, token));
+            } else {
+                tracing::warn!("encryption enabled but no token provided, skipping");
+            }
+        }
+        bw
+    };
 
     let mut b_joined = tokio::io::join(b_reader, b_writer);
 
-    match tokio::io::copy_bidirectional(&mut a_joined, &mut b_joined).await {
+    match tokio::io::copy_bidirectional_with_sizes(&mut a_joined, &mut b_joined, COPY_BUF_SIZE, COPY_BUF_SIZE).await {
         Ok(_) => Ok(()),
         Err(e) if matches!(
             e.kind(),

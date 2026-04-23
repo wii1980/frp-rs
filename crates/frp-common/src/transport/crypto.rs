@@ -103,23 +103,14 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CryptoWriter<W> {
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
 
-        // Zero-copy: encrypt in-place into a reusable buffer instead of
-        // allocating a new Vec on every write.
-        let mut crypt_buf = std::mem::take(&mut this.crypt_buf);
-        crypt_buf.clear();
-        crypt_buf.extend_from_slice(buf);
-        this.enc.clone().encrypt(&mut crypt_buf);
+        this.crypt_buf.clear();
+        this.crypt_buf.extend_from_slice(buf);
+        this.enc.clone().encrypt(&mut this.crypt_buf);
 
         let pinned = std::pin::Pin::new(&mut this.inner);
-        match pinned.poll_write(cx, &crypt_buf) {
-            std::task::Poll::Ready(Ok(n)) => {
-                this.crypt_buf = crypt_buf;
-                std::task::Poll::Ready(Ok(n))
-            }
-            other => {
-                this.crypt_buf = crypt_buf;
-                other
-            }
+        match pinned.poll_write(cx, &this.crypt_buf) {
+            std::task::Poll::Ready(Ok(n)) => std::task::Poll::Ready(Ok(n)),
+            other => other,
         }
     }
 
@@ -169,6 +160,7 @@ impl CfbEncryptor {
         }
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn encrypt(&mut self, buf: &mut [u8]) {
         let mut i = 0;
         while i < buf.len() {
@@ -210,6 +202,7 @@ impl CfbDecryptor {
         }
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn decrypt(&mut self, buf: &mut [u8]) {
         let mut i = 0;
         while i < buf.len() {

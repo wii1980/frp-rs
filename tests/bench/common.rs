@@ -613,17 +613,10 @@ pub async fn measure_tcp_throughput(
     // Retry loop: if measured data is < 50% of expected, retry up to 3 times
     for attempt in 0..3 {
         let stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).await?;
+        stream.set_nodelay(true)?;
 
         let start = Instant::now();
-
-        let (read_half, write_half) = stream.into_split();
-        let mut write_stream = write_half;
-        let mut read_stream = read_half;
-        let send_handle = tokio::spawn(async move { send_traffic(&mut write_stream, total_bytes, chunk_size).await });
-        let recv_handle = tokio::spawn(async move { recv_traffic(&mut read_stream, total_bytes).await });
-
-        let _sent = send_handle.await??;
-        let received = recv_handle.await??;
+        let received = run_echo_transfer(stream, total_bytes, chunk_size).await?;
         let elapsed = start.elapsed();
 
         if received >= total_bytes / 2 {
@@ -642,17 +635,46 @@ pub async fn measure_tcp_throughput(
 
     // Final attempt without retry check
     let stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).await?;
+    stream.set_nodelay(true)?;
     let start = Instant::now();
-    let (read_half, write_half) = stream.into_split();
-    let mut write_stream = write_half;
-    let mut read_stream = read_half;
-    let send_handle = tokio::spawn(async move { send_traffic(&mut write_stream, total_bytes, chunk_size).await });
-    let recv_handle = tokio::spawn(async move { recv_traffic(&mut read_stream, total_bytes).await });
-    let _sent = send_handle.await??;
-    let received = recv_handle.await??;
+    let received = run_echo_transfer(stream, total_bytes, chunk_size).await?;
     let elapsed = start.elapsed();
 
     Ok(ThroughputResult::new(received, elapsed))
+}
+
+/// Run a full-duplex echo transfer: send `total_bytes`, read them back.
+///
+/// The sender keeps its write half alive until the reader finishes, preventing
+/// a premature TCP FIN from cutting off echoed data mid-stream.
+async fn run_echo_transfer(
+    stream: TcpStream,
+    total_bytes: u64,
+    chunk_size: usize,
+) -> std::io::Result<u64> {
+    let (read_half, write_half) = stream.into_split();
+    let mut write_stream = write_half;
+    let mut read_stream = read_half;
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+    let send_handle = tokio::spawn(async move {
+        let result = send_traffic(&mut write_stream, total_bytes, chunk_size).await;
+        // Keep write half alive until reader finishes so the proxy doesn't
+        // see a premature FIN that cascades through the echo path.
+        done_rx.await.ok();
+        drop(write_stream);
+        result
+    });
+
+    let recv_handle = tokio::spawn(async move {
+        let result = recv_traffic(&mut read_stream, total_bytes).await;
+        let _ = done_tx.send(());
+        result
+    });
+
+    let _sent = send_handle.await??;
+    recv_handle.await?
 }
 
 // ---------------------------------------------------------------------------

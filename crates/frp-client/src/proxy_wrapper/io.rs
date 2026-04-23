@@ -2,6 +2,7 @@ use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter, SnappyRe
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
 
 const BUF_CAPACITY: usize = 64 * 1024;
+const COPY_BUF_SIZE: usize = 64 * 1024;
 
 /// Treat these IO error kinds as a normal peer-closed outcome rather than a
 /// failure. Both sides closing at slightly different moments (e.g. RST after
@@ -32,7 +33,7 @@ where
 {
     let mut a = a;
     let mut b = b;
-    match tokio::io::copy_bidirectional(&mut a, &mut b).await {
+    match tokio::io::copy_bidirectional_with_sizes(&mut a, &mut b, COPY_BUF_SIZE, COPY_BUF_SIZE).await {
         Ok(_) => Ok(()),
         Err(ref e) if is_normal_eof(e) => Ok(()),
         Err(e) => Err(e.into()),
@@ -57,28 +58,49 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Send,
     B: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    // Stream A (work connection) gets encryption/compression.
     let (a_reader, a_writer) = tokio::io::split(a);
-    let mut a_reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(BufReader::with_capacity(BUF_CAPACITY, a_reader));
-    let mut a_writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(BufWriter::with_capacity(BUF_CAPACITY, a_writer));
 
-    if use_encryption {
-        if let Some(token) = encryption_token {
-            a_reader = Box::new(GoCompatCryptoReader::new(a_reader, token));
-            a_writer = Box::new(GoCompatCryptoWriter::new(a_writer, token));
+    let a_reader: Box<dyn AsyncRead + Unpin + Send> = if use_compression {
+        let mut r: Box<dyn AsyncRead + Unpin + Send> = Box::new(BufReader::with_capacity(BUF_CAPACITY, a_reader));
+        if use_encryption {
+            if let Some(token) = encryption_token {
+                r = Box::new(GoCompatCryptoReader::new(r, token));
+            }
         }
-    }
+        Box::new(SnappyReader::new(r))
+    } else {
+        let mut r: Box<dyn AsyncRead + Unpin + Send> = Box::new(BufReader::with_capacity(BUF_CAPACITY, a_reader));
+        if use_encryption {
+            if let Some(token) = encryption_token {
+                r = Box::new(GoCompatCryptoReader::new(r, token));
+            }
+        }
+        r
+    };
 
-    if use_compression {
-        a_reader = Box::new(SnappyReader::new(a_reader));
-        a_writer = Box::new(SnappyWriter::new(a_writer));
-    }
+    let a_writer: Box<dyn AsyncWrite + Unpin + Send> = if use_compression {
+        let mut w: Box<dyn AsyncWrite + Unpin + Send> = Box::new(BufWriter::with_capacity(BUF_CAPACITY, a_writer));
+        if use_encryption {
+            if let Some(token) = encryption_token {
+                w = Box::new(GoCompatCryptoWriter::new(w, token));
+            }
+        }
+        Box::new(SnappyWriter::new(w))
+    } else {
+        let mut w: Box<dyn AsyncWrite + Unpin + Send> = Box::new(BufWriter::with_capacity(BUF_CAPACITY, a_writer));
+        if use_encryption {
+            if let Some(token) = encryption_token {
+                w = Box::new(GoCompatCryptoWriter::new(w, token));
+            }
+        }
+        w
+    };
 
     let mut a_joined = tokio::io::join(a_reader, a_writer);
 
     // Stream B (local service) stays plaintext.
     let mut b = b;
-    match tokio::io::copy_bidirectional(&mut a_joined, &mut b).await {
+    match tokio::io::copy_bidirectional_with_sizes(&mut a_joined, &mut b, COPY_BUF_SIZE, COPY_BUF_SIZE).await {
         Ok(_) => Ok(()),
         Err(ref e) if is_normal_eof(e) => Ok(()),
         Err(e) => Err(e.into()),
@@ -97,7 +119,7 @@ where
 {
     let mut a_joined = tokio::io::join(read_half, write_half);
     let mut b = b;
-    match tokio::io::copy_bidirectional(&mut a_joined, &mut b).await {
+    match tokio::io::copy_bidirectional_with_sizes(&mut a_joined, &mut b, COPY_BUF_SIZE, COPY_BUF_SIZE).await {
         Ok(_) => Ok(()),
         Err(ref e) if is_normal_eof(e) => Ok(()),
         Err(e) => Err(e.into()),
@@ -124,25 +146,45 @@ where
     W: AsyncWrite + Unpin + Send,
     B: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    // Only wrap the work connection halves — local service stays plaintext.
-    let mut read_half: Box<dyn AsyncRead + Unpin + Send> = Box::new(BufReader::with_capacity(BUF_CAPACITY, read_half));
-    let mut write_half: Box<dyn AsyncWrite + Unpin + Send> = Box::new(BufWriter::with_capacity(BUF_CAPACITY, write_half));
-
-    if use_encryption {
-        if let Some(token) = encryption_token {
-            read_half = Box::new(GoCompatCryptoReader::new(read_half, token));
-            write_half = Box::new(GoCompatCryptoWriter::new(write_half, token));
+    let read_half: Box<dyn AsyncRead + Unpin + Send> = if use_compression {
+        let mut r: Box<dyn AsyncRead + Unpin + Send> = Box::new(BufReader::with_capacity(BUF_CAPACITY, read_half));
+        if use_encryption {
+            if let Some(token) = encryption_token {
+                r = Box::new(GoCompatCryptoReader::new(r, token));
+            }
         }
-    }
+        Box::new(SnappyReader::new(r))
+    } else {
+        let mut r: Box<dyn AsyncRead + Unpin + Send> = Box::new(BufReader::with_capacity(BUF_CAPACITY, read_half));
+        if use_encryption {
+            if let Some(token) = encryption_token {
+                r = Box::new(GoCompatCryptoReader::new(r, token));
+            }
+        }
+        r
+    };
 
-    if use_compression {
-        read_half = Box::new(SnappyReader::new(read_half));
-        write_half = Box::new(SnappyWriter::new(write_half));
-    }
+    let write_half: Box<dyn AsyncWrite + Unpin + Send> = if use_compression {
+        let mut w: Box<dyn AsyncWrite + Unpin + Send> = Box::new(BufWriter::with_capacity(BUF_CAPACITY, write_half));
+        if use_encryption {
+            if let Some(token) = encryption_token {
+                w = Box::new(GoCompatCryptoWriter::new(w, token));
+            }
+        }
+        Box::new(SnappyWriter::new(w))
+    } else {
+        let mut w: Box<dyn AsyncWrite + Unpin + Send> = Box::new(BufWriter::with_capacity(BUF_CAPACITY, write_half));
+        if use_encryption {
+            if let Some(token) = encryption_token {
+                w = Box::new(GoCompatCryptoWriter::new(w, token));
+            }
+        }
+        w
+    };
 
     let mut a_joined = tokio::io::join(read_half, write_half);
     let mut b = b;
-    match tokio::io::copy_bidirectional(&mut a_joined, &mut b).await {
+    match tokio::io::copy_bidirectional_with_sizes(&mut a_joined, &mut b, COPY_BUF_SIZE, COPY_BUF_SIZE).await {
         Ok(_) => Ok(()),
         Err(ref e) if is_normal_eof(e) => Ok(()),
         Err(e) => Err(e.into()),
