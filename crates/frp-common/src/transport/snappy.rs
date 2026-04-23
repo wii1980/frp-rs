@@ -81,7 +81,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for SnappyReader<R> {
                 return Poll::Ready(Ok(()));
             }
 
-            let mut tmp = [0u8; 65536];
+            let mut tmp = vec![0u8; 65536];
             let mut read_buf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut this.inner).poll_read(cx, &mut read_buf) {
                 Poll::Ready(Ok(())) => {

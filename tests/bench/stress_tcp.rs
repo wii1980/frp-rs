@@ -1,8 +1,13 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
 
 use super::common::*;
+
+/// Per-connection timeout for multiconn stress tests.
+/// Must be generous enough for the frp proxy to establish work connections
+/// under load, but finite so a stuck connection doesn't hang the entire test.
+const MULTICONN_PER_CONN_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn multiconn_throughput(
     proxy_port: u16,
@@ -16,20 +21,24 @@ async fn multiconn_throughput(
     for _ in 0..num_conns {
         let port = proxy_port;
         handles.push(tokio::spawn(async move {
-            let stream = TcpStream::connect(format!("127.0.0.1:{port}")).await?;
-            let (mut read_half, mut write_half) = tokio::io::split(stream);
+            tokio::time::timeout(MULTICONN_PER_CONN_TIMEOUT, async {
+                let stream = TcpStream::connect(format!("127.0.0.1:{port}")).await?;
+                let (mut read_half, mut write_half) = tokio::io::split(stream);
 
-            let send_handle = tokio::spawn(async move {
-                send_traffic(&mut write_half, bytes_per_conn, 8192).await
-            });
-            let recv_handle = tokio::spawn(async move {
-                recv_traffic(&mut read_half, bytes_per_conn).await
-            });
+                let send_handle = tokio::spawn(async move {
+                    send_traffic(&mut write_half, bytes_per_conn, 8192).await
+                });
+                let recv_handle = tokio::spawn(async move {
+                    recv_traffic(&mut read_half, bytes_per_conn).await
+                });
 
-            let sent = send_handle.await??;
-            let received = recv_handle.await??;
-            let _ = sent;
-            Ok(received)
+                let sent = send_handle.await??;
+                let received = recv_handle.await??;
+                let _ = sent;
+                Ok::<u64, anyhow::Error>(received)
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("connection timed out after 30s"))?
         }));
     }
 
