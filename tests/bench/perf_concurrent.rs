@@ -76,6 +76,9 @@ async fn run_concurrent_test_rust(
     ports: &'static BenchPorts,
     n: usize,
 ) -> anyhow::Result<(ConnectionResult, Child, Child)> {
+    wait_for_port_free(ports.frps_port).await;
+    wait_for_port_free(ports.proxy_port).await;
+    wait_for_port_free(ports.echo_port).await;
     let server = start_rust_server(ports, false).await?;
     let _echo = start_throughput_echo_server(ports.echo_port).await?;
     let client = start_rust_client(ports, "perf-concurrent", false).await?;
@@ -89,6 +92,9 @@ async fn run_concurrent_test_go(
     ports: &'static BenchPorts,
     n: usize,
 ) -> anyhow::Result<(ConnectionResult, Child, Child)> {
+    wait_for_port_free(ports.frps_port).await;
+    wait_for_port_free(ports.proxy_port).await;
+    wait_for_port_free(ports.echo_port).await;
     let server = start_go_server(ports, false).await?;
     let _echo = start_throughput_echo_server(ports.echo_port).await?;
     let client = start_go_client(ports, "perf-concurrent", false).await?;
@@ -104,7 +110,7 @@ async fn bench_perf_concurrent_rust_100() -> anyhow::Result<()> {
     bench_init("perf_concurrent_rust_100");
 
     let (result, mut server, mut client) =
-        run_concurrent_test_rust(&PORTS_PERF_CONCURRENT_RUST, 100).await?;
+        run_concurrent_test_rust(&PORTS_PERF_CONCURRENT_RUST_100, 100).await?;
 
     print_conn_result("Rust 100 concurrent", &result);
     print_json_conn("perf_concurrent_rust_100", "rust", &result);
@@ -112,7 +118,7 @@ async fn bench_perf_concurrent_rust_100() -> anyhow::Result<()> {
 
     kill_child(&mut client).await;
     kill_child(&mut server).await;
-    cleanup_config_files(&PORTS_PERF_CONCURRENT_RUST).await;
+    cleanup_config_files(&PORTS_PERF_CONCURRENT_RUST_100).await;
     Ok(())
 }
 
@@ -127,7 +133,7 @@ async fn bench_perf_concurrent_go_100() -> anyhow::Result<()> {
     bench_init("perf_concurrent_go_100");
 
     let (result, mut server, mut client) =
-        run_concurrent_test_go(&PORTS_PERF_CONCURRENT_GO, 100).await?;
+        run_concurrent_test_go(&PORTS_PERF_CONCURRENT_GO_100, 100).await?;
 
     print_conn_result("Go 100 concurrent", &result);
     print_json_conn("perf_concurrent_go_100", "go", &result);
@@ -135,7 +141,7 @@ async fn bench_perf_concurrent_go_100() -> anyhow::Result<()> {
 
     kill_child(&mut client).await;
     kill_child(&mut server).await;
-    cleanup_config_files(&PORTS_PERF_CONCURRENT_GO).await;
+    cleanup_config_files(&PORTS_PERF_CONCURRENT_GO_100).await;
     Ok(())
 }
 
@@ -145,7 +151,7 @@ async fn bench_perf_concurrent_rust_500() -> anyhow::Result<()> {
     bench_init("perf_concurrent_rust_500");
 
     let (result, mut server, mut client) =
-        run_concurrent_test_rust(&PORTS_PERF_CONCURRENT_RUST, 500).await?;
+        run_concurrent_test_rust(&PORTS_PERF_CONCURRENT_RUST_500, 500).await?;
 
     print_conn_result("Rust 500 concurrent", &result);
     print_json_conn("perf_concurrent_rust_500", "rust", &result);
@@ -153,7 +159,7 @@ async fn bench_perf_concurrent_rust_500() -> anyhow::Result<()> {
 
     kill_child(&mut client).await;
     kill_child(&mut server).await;
-    cleanup_config_files(&PORTS_PERF_CONCURRENT_RUST).await;
+    cleanup_config_files(&PORTS_PERF_CONCURRENT_RUST_500).await;
     Ok(())
 }
 
@@ -168,7 +174,7 @@ async fn bench_perf_concurrent_go_500() -> anyhow::Result<()> {
     bench_init("perf_concurrent_go_500");
 
     let (result, mut server, mut client) =
-        run_concurrent_test_go(&PORTS_PERF_CONCURRENT_GO, 500).await?;
+        run_concurrent_test_go(&PORTS_PERF_CONCURRENT_GO_500, 500).await?;
 
     print_conn_result("Go 500 concurrent", &result);
     print_json_conn("perf_concurrent_go_500", "go", &result);
@@ -176,7 +182,7 @@ async fn bench_perf_concurrent_go_500() -> anyhow::Result<()> {
 
     kill_child(&mut client).await;
     kill_child(&mut server).await;
-    cleanup_config_files(&PORTS_PERF_CONCURRENT_GO).await;
+    cleanup_config_files(&PORTS_PERF_CONCURRENT_GO_500).await;
     Ok(())
 }
 
@@ -186,7 +192,7 @@ async fn bench_perf_concurrent_rust_1000() -> anyhow::Result<()> {
     bench_init("perf_concurrent_rust_1000");
 
     let (result, mut server, mut client) =
-        run_concurrent_test_rust(&PORTS_PERF_CONCURRENT_RUST, 1000).await?;
+        run_concurrent_test_rust(&PORTS_PERF_CONCURRENT_RUST_1000, 1000).await?;
 
     print_conn_result("Rust 1000 concurrent", &result);
     print_json_conn("perf_concurrent_rust_1000", "rust", &result);
@@ -194,7 +200,7 @@ async fn bench_perf_concurrent_rust_1000() -> anyhow::Result<()> {
 
     kill_child(&mut client).await;
     kill_child(&mut server).await;
-    cleanup_config_files(&PORTS_PERF_CONCURRENT_RUST).await;
+    cleanup_config_files(&PORTS_PERF_CONCURRENT_RUST_1000).await;
     Ok(())
 }
 
@@ -209,7 +215,7 @@ async fn bench_perf_concurrent_go_1000() -> anyhow::Result<()> {
     bench_init("perf_concurrent_go_1000");
 
     let (result, mut server, mut client) =
-        run_concurrent_test_go(&PORTS_PERF_CONCURRENT_GO, 1000).await?;
+        run_concurrent_test_go(&PORTS_PERF_CONCURRENT_GO_1000, 1000).await?;
 
     print_conn_result("Go 1000 concurrent", &result);
     print_json_conn("perf_concurrent_go_1000", "go", &result);
@@ -217,6 +223,6 @@ async fn bench_perf_concurrent_go_1000() -> anyhow::Result<()> {
 
     kill_child(&mut client).await;
     kill_child(&mut server).await;
-    cleanup_config_files(&PORTS_PERF_CONCURRENT_GO).await;
+    cleanup_config_files(&PORTS_PERF_CONCURRENT_GO_1000).await;
     Ok(())
 }

@@ -57,10 +57,11 @@ where
                 return Ok(());
             };
 
-            let ctrl = control.read().await;
-            if let Err(e) = ctrl.deliver_work_conn(stream) {
-                tracing::warn!(run_id = %client_run_id, error = %e, "failed to deliver TLS work conn");
-            }
+            let pool = {
+                let ctrl = control.read().await;
+                ctrl.pool().clone()
+            };
+            pool.deliver(Box::new(stream)).await;
             Ok(())
         }
         msg::TYPE_NEW_VISITOR_CONN => {
@@ -132,9 +133,9 @@ where
         return Ok(());
     };
 
-    let (work_conn_rx, request_result) = {
+    let (pool, request_result) = {
         let ctrl = control.read().await;
-        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
+        (ctrl.pool().clone(), ctrl.request_work_conn())
     };
     if let Err(e) = request_result {
         let resp = msg::NewVisitorConnResp {
@@ -145,27 +146,13 @@ where
         return Ok(());
     }
 
-    let mut work_conn = {
-        let mut rx = work_conn_rx.lock().await;
-        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
-            Ok(Some(conn)) => conn,
-            Ok(None) => {
-                let resp = msg::NewVisitorConnResp {
-                    proxy_name: Some(proxy_name.clone()),
-                    error: Some("work conn channel closed".to_string()),
-                };
-                let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
-                return Ok(());
-            }
-            Err(_) => {
-                let resp = msg::NewVisitorConnResp {
-                    proxy_name: Some(proxy_name.clone()),
-                    error: Some("timed out waiting for work conn".to_string()),
-                };
-                let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
-                return Ok(());
-            }
-        }
+    let Some(mut work_conn) = pool.take(Duration::from_secs(10)).await else {
+        let resp = msg::NewVisitorConnResp {
+            proxy_name: Some(proxy_name.clone()),
+            error: Some("timed out waiting for work conn".to_string()),
+        };
+        let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+        return Ok(());
     };
 
     let resp = msg::NewVisitorConnResp {
@@ -452,10 +439,11 @@ async fn handle_incoming_work_conn(
         return Ok(());
     };
 
-    let ctrl = control.read().await;
-    if let Err(e) = ctrl.deliver_work_conn(stream) {
-        tracing::warn!(run_id = %client_run_id, error = %e, "failed to deliver work conn");
-    }
+    let pool = {
+        let ctrl = control.read().await;
+        ctrl.pool().clone()
+    };
+    pool.deliver(Box::new(stream)).await;
     Ok(())
 }
 
@@ -518,9 +506,9 @@ async fn handle_stcp_visitor_connection(
         return Ok(());
     };
 
-    let (work_conn_rx, request_result) = {
+    let (pool, request_result) = {
         let ctrl = control.read().await;
-        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
+        (ctrl.pool().clone(), ctrl.request_work_conn())
     };
     if let Err(e) = request_result {
         let resp = msg::NewVisitorConnResp {
@@ -531,27 +519,13 @@ async fn handle_stcp_visitor_connection(
         return Ok(());
     }
 
-    let mut work_conn = {
-        let mut rx = work_conn_rx.lock().await;
-        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
-            Ok(Some(conn)) => conn,
-            Ok(None) => {
-                let resp = msg::NewVisitorConnResp {
-                    proxy_name: Some(proxy_name.clone()),
-                    error: Some("work conn channel closed".to_string()),
-                };
-                let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
-                return Ok(());
-            }
-            Err(_) => {
-                let resp = msg::NewVisitorConnResp {
-                    proxy_name: Some(proxy_name.clone()),
-                    error: Some("timed out waiting for work conn".to_string()),
-                };
-                let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
-                return Ok(());
-            }
-        }
+    let Some(mut work_conn) = pool.take(Duration::from_secs(10)).await else {
+        let resp = msg::NewVisitorConnResp {
+            proxy_name: Some(proxy_name.clone()),
+            error: Some("timed out waiting for work conn".to_string()),
+        };
+        let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+        return Ok(());
     };
 
     let resp = msg::NewVisitorConnResp {
@@ -635,14 +609,10 @@ where
     let run_id = uuid::Uuid::new_v4().to_string();
 
     let (msg_tx, msg_rx) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
-    let (work_conn_tx, work_conn_rx) =
-        tokio::sync::mpsc::unbounded_channel::<Box<dyn frp_common::transport::connector::AsyncStream>>();
 
     let mut control = crate::control::Control::new(
         login.clone(),
-        msg_tx,
-        work_conn_tx,
-        work_conn_rx,
+        msg_tx.clone(),
     );
     control.run_id = run_id.clone();
 

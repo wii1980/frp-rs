@@ -68,20 +68,16 @@ where
         anyhow::anyhow!("control not found for run_id {run_id}")
     })?;
 
-    let (work_conn_rx, request_result) = {
+    let (pool, request_result) = {
         let ctrl = control.read().await;
-        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
+        (ctrl.pool().clone(), ctrl.request_work_conn())
     };
     request_result.map_err(|e| anyhow::anyhow!("failed to request work conn: {e}"))?;
 
-    let mut work_conn = {
-        let mut rx = work_conn_rx.lock().await;
-        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
-            Ok(Some(conn)) => conn,
-            Ok(None) => anyhow::bail!("work conn channel closed"),
-            Err(_) => anyhow::bail!("timed out waiting for work conn"),
-        }
-    };
+    let mut work_conn = pool
+        .take(Duration::from_secs(10))
+        .await
+        .ok_or_else(|| anyhow::anyhow!("timed out waiting for work conn"))?;
 
     let start = msg::StartWorkConn {
         proxy_name: Some(proxy_name.clone()),
@@ -191,20 +187,16 @@ async fn handle_vhost_https_conn(
         anyhow::anyhow!("control not found for run_id {run_id}")
     })?;
 
-    let (work_conn_rx, request_result) = {
+    let (pool, request_result) = {
         let ctrl = control.read().await;
-        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
+        (ctrl.pool().clone(), ctrl.request_work_conn())
     };
     request_result.map_err(|e| anyhow::anyhow!("failed to request work conn: {e}"))?;
 
-    let mut work_conn = {
-        let mut rx = work_conn_rx.lock().await;
-        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
-            Ok(Some(conn)) => conn,
-            Ok(None) => anyhow::bail!("work conn channel closed"),
-            Err(_) => anyhow::bail!("timed out waiting for work conn"),
-        }
-    };
+    let mut work_conn = pool
+        .take(Duration::from_secs(10))
+        .await
+        .ok_or_else(|| anyhow::anyhow!("timed out waiting for work conn"))?;
 
     let start = msg::StartWorkConn {
         proxy_name: Some(proxy_name.clone()),

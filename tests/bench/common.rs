@@ -1,10 +1,5 @@
 #![allow(dead_code)]
 
-//! Benchmark infrastructure for frp-rs stress tests and Go comparison.
-//!
-//! Provides port constants, timing utilities, result formatting, process
-//! lifecycle helpers, and echo servers used by all benchmark tests.
-
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -152,15 +147,35 @@ pub const PORTS_PERF_UDP_GO: BenchPorts = BenchPorts {
     proxy_port: 23111,
     echo_port: 25110,
 };
-pub const PORTS_PERF_CONCURRENT_RUST: BenchPorts = BenchPorts {
+pub const PORTS_PERF_CONCURRENT_RUST_100: BenchPorts = BenchPorts {
     frps_port: 23200,
     proxy_port: 23201,
     echo_port: 25200,
 };
-pub const PORTS_PERF_CONCURRENT_GO: BenchPorts = BenchPorts {
+pub const PORTS_PERF_CONCURRENT_RUST_500: BenchPorts = BenchPorts {
+    frps_port: 23202,
+    proxy_port: 23203,
+    echo_port: 25201,
+};
+pub const PORTS_PERF_CONCURRENT_RUST_1000: BenchPorts = BenchPorts {
+    frps_port: 23204,
+    proxy_port: 23205,
+    echo_port: 25202,
+};
+pub const PORTS_PERF_CONCURRENT_GO_100: BenchPorts = BenchPorts {
     frps_port: 23210,
     proxy_port: 23211,
     echo_port: 25210,
+};
+pub const PORTS_PERF_CONCURRENT_GO_500: BenchPorts = BenchPorts {
+    frps_port: 23212,
+    proxy_port: 23213,
+    echo_port: 25211,
+};
+pub const PORTS_PERF_CONCURRENT_GO_1000: BenchPorts = BenchPorts {
+    frps_port: 23214,
+    proxy_port: 23215,
+    echo_port: 25212,
 };
 pub const PORTS_PERF_LATENCY_RUST: BenchPorts = BenchPorts {
     frps_port: 23300,
@@ -310,6 +325,18 @@ pub async fn wait_for_port(port: u16) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("port {port} not ready after 10s");
+}
+
+/// Wait until a TCP port is no longer bound (free for reuse).
+pub async fn wait_for_port_free(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("port {port} still in use after 10s");
 }
 
 /// Wait for a TCP proxy to become fully ready by sending a probe.

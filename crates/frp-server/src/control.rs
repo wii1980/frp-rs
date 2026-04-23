@@ -1,13 +1,59 @@
 use frp_common::msg;
 use frp_common::transport::connector::AsyncStream;
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, Mutex, oneshot};
 
 /// Outbound message queued by proxy runners to be written on the control
 /// connection by its writer task.
 #[derive(Debug, Clone)]
 pub enum OutMsg {
     ReqWorkConn,
+}
+
+pub struct WorkConnPool {
+    pool: Mutex<Vec<Box<dyn AsyncStream>>>,
+    waiters: Mutex<Vec<oneshot::Sender<Box<dyn AsyncStream>>>>,
+}
+
+impl Default for WorkConnPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkConnPool {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            pool: Mutex::new(Vec::new()),
+            waiters: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub async fn deliver(&self, conn: Box<dyn AsyncStream>) {
+        let mut waiters = self.waiters.lock().await;
+        while let Some(tx) = waiters.pop() {
+            if !tx.is_closed() {
+                drop(waiters);
+                let _ = tx.send(conn);
+                return;
+            }
+        }
+        drop(waiters);
+        self.pool.lock().await.push(conn);
+    }
+
+    #[must_use]
+    pub async fn take(&self, timeout: Duration) -> Option<Box<dyn AsyncStream>> {
+        if let Some(conn) = self.pool.lock().await.pop() {
+            return Some(conn);
+        }
+
+        let (tx, rx) = oneshot::channel();
+        self.waiters.lock().await.push(tx);
+        tokio::time::timeout(timeout, rx).await.ok()?.ok()
+    }
 }
 
 pub struct Control {
@@ -19,19 +65,12 @@ pub struct Control {
 
     msg_tx: mpsc::UnboundedSender<OutMsg>,
 
-    work_conn_tx: mpsc::UnboundedSender<Box<dyn AsyncStream>>,
-
-    work_conn_rx: Arc<Mutex<mpsc::UnboundedReceiver<Box<dyn AsyncStream>>>>,
+    pool: Arc<WorkConnPool>,
 }
 
 impl Control {
     #[must_use]
-    pub fn new(
-        login: msg::Login,
-        msg_tx: mpsc::UnboundedSender<OutMsg>,
-        work_conn_tx: mpsc::UnboundedSender<Box<dyn AsyncStream>>,
-        work_conn_rx: mpsc::UnboundedReceiver<Box<dyn AsyncStream>>,
-    ) -> Self {
+    pub fn new(login: msg::Login, msg_tx: mpsc::UnboundedSender<OutMsg>) -> Self {
         Self {
             run_id: login.run_id.clone().unwrap_or_default(),
             user: login.user.clone().unwrap_or_default(),
@@ -39,8 +78,7 @@ impl Control {
             login_msg: login,
             proxy_ports: std::collections::HashMap::new(),
             msg_tx,
-            work_conn_tx,
-            work_conn_rx: Arc::new(Mutex::new(work_conn_rx)),
+            pool: Arc::new(WorkConnPool::new()),
         }
     }
 
@@ -52,8 +90,6 @@ impl Control {
         self.proxy_ports.remove(proxy_name)
     }
 
-    /// Request a new work connection from the client.
-    ///
     /// # Errors
     /// Returns error if the outbound channel is closed (control gone).
     pub fn request_work_conn(&self) -> Result<(), String> {
@@ -62,26 +98,15 @@ impl Control {
             .map_err(|e| e.to_string())
     }
 
-    /// Deliver a newly-accepted work connection to this control.
-    ///
-    /// # Errors
-    /// Returns error if the receiver side has been dropped.
-    pub fn deliver_work_conn(&self, stream: impl AsyncStream + 'static) -> Result<(), String> {
-        self.work_conn_tx
-            .send(Box::new(stream))
-            .map_err(|e| e.to_string())
-    }
-
     #[must_use]
-    pub fn work_conn_receiver(&self) -> Arc<Mutex<mpsc::UnboundedReceiver<Box<dyn AsyncStream>>>> {
-        self.work_conn_rx.clone()
+    pub fn pool(&self) -> &Arc<WorkConnPool> {
+        &self.pool
     }
 
     #[cfg(test)]
     #[must_use]
     pub fn new_for_tests(login: msg::Login) -> Self {
         let (msg_tx, _) = mpsc::unbounded_channel();
-        let (work_tx, work_rx) = mpsc::unbounded_channel();
-        Self::new(login, msg_tx, work_tx, work_rx)
+        Self::new(login, msg_tx)
     }
 }
