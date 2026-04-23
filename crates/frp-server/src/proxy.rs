@@ -234,6 +234,7 @@ impl TcpProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn test_tcp_proxy_new() {
@@ -249,6 +250,119 @@ mod tests {
         assert_eq!(proxy.name(), "dns");
         assert_eq!(proxy.local_addr(), "8.8.8.8:53");
         assert_eq!(proxy.remote_port(), 6053);
+    }
+
+    #[tokio::test]
+    async fn test_server_join_with_options_encryption() {
+        let (mut a_client, a_server) = tokio::io::duplex(8192);
+        let (mut b_client, b_server) = tokio::io::duplex(8192);
+
+        let relay = tokio::spawn(async move {
+            join_with_options(a_server, b_server, true, false, Some("test-token")).await
+        });
+
+        // Write plaintext to A (user side); B's writer encrypts, so b_client receives ciphertext.
+        a_client.write_all(b"hello encrypted").await.unwrap();
+        a_client.shutdown().await.unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let n = b_client.read(&mut buf).await.unwrap();
+        assert!(n > 0, "should receive data on B side");
+        assert_ne!(
+            &buf[..n],
+            b"hello encrypted",
+            "data should be encrypted, not plaintext"
+        );
+
+        drop(a_client);
+        drop(b_client);
+        relay.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_server_join_with_options_compression() {
+        let (mut a_client, a_server) = tokio::io::duplex(8192);
+        let (mut b_client, b_server) = tokio::io::duplex(8192);
+
+        let relay = tokio::spawn(async move {
+            join_with_options(a_server, b_server, false, true, None).await
+        });
+
+        // Write plaintext to A; B's writer compresses with Snappy framing.
+        a_client.write_all(b"hello compressed").await.unwrap();
+        a_client.shutdown().await.unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let n = b_client.read(&mut buf).await.unwrap();
+        assert!(n > 0, "should receive data on B side");
+        assert_ne!(
+            &buf[..n],
+            b"hello compressed",
+            "data should be compressed, not plaintext"
+        );
+
+        drop(a_client);
+        drop(b_client);
+        relay.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_server_join_with_options_encryption_and_compression() {
+        let (mut a_client, a_server) = tokio::io::duplex(8192);
+        let (mut b_client, b_server) = tokio::io::duplex(8192);
+
+        let relay = tokio::spawn(async move {
+            join_with_options(a_server, b_server, true, true, Some("test-token")).await
+        });
+
+        // Write plaintext to A; B's writer compresses then encrypts.
+        a_client
+            .write_all(b"hello encrypted and compressed")
+            .await
+            .unwrap();
+        a_client.shutdown().await.unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let n = b_client.read(&mut buf).await.unwrap();
+        assert!(n > 0, "should receive data on B side");
+        assert_ne!(
+            &buf[..n],
+            b"hello encrypted and compressed",
+            "data should be compressed+encrypted, not plaintext"
+        );
+
+        drop(a_client);
+        drop(b_client);
+        relay.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_server_join_with_options_encryption_no_token_logs_warning() {
+        let (mut a_client, a_server) = tokio::io::duplex(8192);
+        let (mut b_client, b_server) = tokio::io::duplex(8192);
+
+        // encryption=true but token=None → should behave like plaintext (encryption skipped).
+        let relay = tokio::spawn(async move {
+            join_with_options(a_server, b_server, true, false, None).await
+        });
+
+        a_client
+            .write_all(b"no token plaintext")
+            .await
+            .unwrap();
+        a_client.shutdown().await.unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let n = b_client.read(&mut buf).await.unwrap();
+        assert_eq!(
+            &buf[..n],
+            b"no token plaintext",
+            "without a token, encryption is skipped and data should be plaintext"
+        );
+
+        drop(a_client);
+        drop(b_client);
+        relay.await.unwrap().unwrap();
     }
 }
 
