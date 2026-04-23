@@ -89,6 +89,10 @@ name = "e2e_websocket_proxy"
 path = "../../tests/e2e_websocket_proxy.rs"
 
 [[test]]
+name = "e2e_encryption_compression"
+path = "../../tests/e2e_encryption_compression.rs"
+
+[[test]]
 name = "bench"
 path = "../../tests/bench.rs"
 
