@@ -21,25 +21,21 @@ impl<R: AsyncRead + Unpin> SnappyReader<R> {
     pub fn new(inner: R) -> Self {
         Self {
             inner,
-            compressed_buf: Vec::new(),
-            decompressed_buf: Vec::new(),
+            compressed_buf: Vec::with_capacity(64 * 1024),
+            decompressed_buf: Vec::with_capacity(64 * 1024),
             decompressed_pos: 0,
             eof: false,
         }
     }
 }
 
-fn decompress_from_buf(compressed: &[u8]) -> (usize, std::io::Result<Vec<u8>>) {
+fn decompress_from_buf(compressed: &[u8], out: &mut Vec<u8>) -> (usize, std::io::Result<usize>) {
+    out.clear();
     let cursor = Cursor::new(compressed);
     let mut decoder = FrameDecoder::new(cursor);
-    let mut out = Vec::new();
-    let res = decoder.read_to_end(&mut out);
+    let res = decoder.read_to_end(out);
     let consumed = usize::try_from(decoder.into_inner().position()).unwrap_or(usize::MAX);
-    let result = match res {
-        Ok(_) => Ok(out),
-        Err(e) => Err(e),
-    };
-    (consumed, result)
+    (consumed, res)
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for SnappyReader<R> {
@@ -64,15 +60,14 @@ impl<R: AsyncRead + Unpin> AsyncRead for SnappyReader<R> {
             }
 
             if !this.compressed_buf.is_empty() {
-                let (consumed, result) = decompress_from_buf(&this.compressed_buf);
+                let (consumed, result) =
+                    decompress_from_buf(&this.compressed_buf, &mut this.decompressed_buf);
 
                 match result {
-                    Ok(decompressed) => {
+                    Ok(_) => {
                         this.compressed_buf.drain(..consumed);
-                        if decompressed.is_empty() {
-                            // Stream header consumed but no data yet
+                        if this.decompressed_buf.is_empty() {
                         } else {
-                            this.decompressed_buf = decompressed;
                             this.decompressed_pos = 0;
                             continue;
                         }
@@ -86,7 +81,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for SnappyReader<R> {
                 return Poll::Ready(Ok(()));
             }
 
-            let mut tmp = [0u8; 8192];
+            let mut tmp = [0u8; 65536];
             let mut read_buf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut this.inner).poll_read(cx, &mut read_buf) {
                 Poll::Ready(Ok(())) => {
@@ -96,14 +91,14 @@ impl<R: AsyncRead + Unpin> AsyncRead for SnappyReader<R> {
                         if this.compressed_buf.is_empty() {
                             return Poll::Ready(Ok(()));
                         }
-                        let (consumed, result) = decompress_from_buf(&this.compressed_buf);
+                        let (consumed, result) =
+                            decompress_from_buf(&this.compressed_buf, &mut this.decompressed_buf);
                         match result {
-                            Ok(decompressed) => {
+                            Ok(_) => {
                                 this.compressed_buf.drain(..consumed);
-                                if decompressed.is_empty() {
+                                if this.decompressed_buf.is_empty() {
                                     return Poll::Ready(Ok(()));
                                 }
-                                this.decompressed_buf = decompressed;
                                 this.decompressed_pos = 0;
                             }
                             Err(e) => return Poll::Ready(Err(e)),
@@ -121,6 +116,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for SnappyReader<R> {
 /// Snappy compression writer using xerial framing format.
 ///
 /// Compatible with Go's `snappy.NewWriter()`.
+///
+/// Relies on `FrameEncoder`'s internal 64KB buffer for batching. Small writes
+/// accumulate in the encoder until its buffer fills (at which point a frame is
+/// emitted automatically) or an explicit flush/shutdown is requested.
 pub struct SnappyWriter<W> {
     inner: W,
     encoder: FrameEncoder<Vec<u8>>,
@@ -131,8 +130,8 @@ impl<W: AsyncWrite + Unpin> SnappyWriter<W> {
     pub fn new(inner: W) -> Self {
         Self {
             inner,
-            encoder: FrameEncoder::new(Vec::new()),
-            pending: Vec::new(),
+            encoder: FrameEncoder::new(Vec::with_capacity(64 * 1024)),
+            pending: Vec::with_capacity(64 * 1024),
         }
     }
 }
@@ -162,37 +161,27 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for SnappyWriter<W> {
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
 
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
         match drain_pending(&mut this.inner, &mut this.pending, cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => return Poll::Pending,
         }
 
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-
         this.encoder.write_all(buf)?;
-        this.encoder.flush()?;
 
         let framed = std::mem::take(this.encoder.get_mut());
-        if framed.is_empty() {
-            return Poll::Ready(Ok(buf.len()));
+        if !framed.is_empty() {
+            this.pending.extend_from_slice(&framed);
         }
 
-        let mut offset = 0;
-        while offset < framed.len() {
-            match Pin::new(&mut this.inner).poll_write(cx, &framed[offset..]) {
-                Poll::Ready(Ok(n)) => offset += n,
-                Poll::Ready(Err(e)) => {
-                    this.pending.extend_from_slice(&framed[offset..]);
-                    return Poll::Ready(Err(e));
-                }
-                Poll::Pending => {
-                    this.pending.extend_from_slice(&framed[offset..]);
-                    return Poll::Ready(Ok(buf.len()));
-                }
-            }
+        match drain_pending(&mut this.inner, &mut this.pending, cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
         }
 
         Poll::Ready(Ok(buf.len()))

@@ -25,10 +25,16 @@ pub fn new_server_tls_config(
         Arc::new(rustls::server::NoClientAuth)
     };
 
-    rustls::ServerConfig::builder()
+    let mut config = rustls::ServerConfig::builder()
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(certs, key)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    config.session_storage = rustls::server::ServerSessionMemoryCache::new(256);
+    config.ticketer = rustls::crypto::ring::Ticketer::new()
+        .map_err(|e| format!("ticketer: {e}"))?;
+
+    Ok(config)
 }
 
 /// Generate a client TLS config from cert/key/CA files.
@@ -50,18 +56,23 @@ pub fn new_client_tls_config(
         if let (Some(cp), Some(kp)) = (cert_path, key_path) {
             let certs = load_certs(Some(cp))?;
             let key = load_key(Some(kp))?;
-            builder
-                .with_client_auth_cert(certs, key)
-                .map_err(|e| e.to_string())
-        } else {
-            Ok(builder.with_no_client_auth())
+        let mut config = builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| e.to_string())?;
+        config.resumption = rustls::client::Resumption::default();
+        Ok(config)
+    } else {
+        let mut config = builder.with_no_client_auth();
+        config.resumption = rustls::client::Resumption::default();
+        Ok(config)
         }
     } else {
         // No CA specified — mirror Go frp behavior: InsecureSkipVerify = true.
-        let config = rustls::ClientConfig::builder()
+        let mut config = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
             .with_no_client_auth();
+        config.resumption = rustls::client::Resumption::default();
         Ok(config)
     }
 }

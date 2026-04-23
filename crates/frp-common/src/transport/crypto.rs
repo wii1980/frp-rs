@@ -71,6 +71,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for CryptoReader<R> {
 pub struct CryptoWriter<W> {
     inner: W,
     enc: Aes256CfbEnc,
+    crypt_buf: Vec<u8>,
 }
 
 impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
@@ -80,7 +81,7 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
     /// Panics if key or IV length is invalid for AES-256-CFB.
     pub fn new(inner: W, key: &[u8], iv: &[u8]) -> Self {
         let enc = Aes256CfbEnc::new_from_slices(key, iv).expect("invalid key/iv");
-        Self { inner, enc }
+        Self { inner, enc, crypt_buf: Vec::with_capacity(64 * 1024) }
     }
 
     /// Create a new crypto writer from auth token.
@@ -101,12 +102,24 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CryptoWriter<W> {
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        let mut encrypted = buf.to_vec();
-        this.enc.clone().encrypt(&mut encrypted);
+
+        // Zero-copy: encrypt in-place into a reusable buffer instead of
+        // allocating a new Vec on every write.
+        let mut crypt_buf = std::mem::take(&mut this.crypt_buf);
+        crypt_buf.clear();
+        crypt_buf.extend_from_slice(buf);
+        this.enc.clone().encrypt(&mut crypt_buf);
+
         let pinned = std::pin::Pin::new(&mut this.inner);
-        match pinned.poll_write(cx, &encrypted) {
-            std::task::Poll::Ready(Ok(n)) => std::task::Poll::Ready(Ok(n)),
-            other => other,
+        match pinned.poll_write(cx, &crypt_buf) {
+            std::task::Poll::Ready(Ok(n)) => {
+                this.crypt_buf = crypt_buf;
+                std::task::Poll::Ready(Ok(n))
+            }
+            other => {
+                this.crypt_buf = crypt_buf;
+                other
+            }
         }
     }
 
@@ -321,6 +334,7 @@ pub struct GoCompatCryptoWriter<W> {
     iv: [u8; IV_LEN],
     enc: Option<CfbEncryptor>,
     iv_sent: bool,
+    crypt_buf: Vec<u8>,
 }
 
 impl<W: AsyncWrite + Unpin> GoCompatCryptoWriter<W> {
@@ -331,6 +345,7 @@ impl<W: AsyncWrite + Unpin> GoCompatCryptoWriter<W> {
             iv: random_iv(),
             enc: None,
             iv_sent: false,
+            crypt_buf: Vec::with_capacity(64 * 1024),
         }
     }
 }
@@ -364,10 +379,11 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for GoCompatCryptoWriter<W> {
             return pinned.poll_write(cx, buf);
         }
 
-        let mut encrypted = buf.to_vec();
-        this.enc.as_mut().unwrap().encrypt(&mut encrypted);
+        this.crypt_buf.clear();
+        this.crypt_buf.extend_from_slice(buf);
+        this.enc.as_mut().unwrap().encrypt(&mut this.crypt_buf);
         let pinned = std::pin::Pin::new(&mut this.inner);
-        match pinned.poll_write(cx, &encrypted) {
+        match pinned.poll_write(cx, &this.crypt_buf) {
             std::task::Poll::Ready(Ok(n)) => std::task::Poll::Ready(Ok(n)),
             other => other,
         }

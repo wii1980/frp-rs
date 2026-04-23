@@ -5,9 +5,15 @@ use tokio_yamux::{Config, Session, StreamHandle};
 
 pub type YamuxStream = StreamHandle;
 
+/// Default maximum stream window size — matches client-side connector config.
+pub const DEFAULT_MAX_STREAM_WINDOW_SIZE: u32 = 6 * 1024 * 1024;
+
 #[must_use]
 pub fn new_config() -> Config {
-    Config::default()
+    Config {
+        max_stream_window_size: DEFAULT_MAX_STREAM_WINDOW_SIZE,
+        ..Config::default()
+    }
 }
 
 pub struct YamuxSession<T> {
