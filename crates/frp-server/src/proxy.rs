@@ -42,12 +42,7 @@ where
 ///
 /// In frp's proxy model, encryption/compression is applied **only** to the work
 /// connection side (stream B). The user connection side (stream A) remains
-/// plaintext so external users are unaware of the encryption layer.
-///
-/// Data flow:
-/// ```text
-/// user_conn (plaintext) ──► server ◄──► work_conn (encrypted/compressed) ──► client ◄──► local service (plaintext)
-/// ```
+/// plaintext.
 ///
 /// # Arguments
 /// * `a` - First stream (user connection — stays plaintext)
@@ -69,55 +64,15 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Send,
     B: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    // Stream A (user connection) stays plaintext — no wrapping.
     let (a_reader, a_writer) = tokio::io::split(a);
     let mut a_joined = tokio::io::join(a_reader, a_writer);
 
     let (b_reader, b_writer) = tokio::io::split(b);
 
-    let b_reader: Box<dyn AsyncRead + Unpin + Send> = if use_compression {
-        let mut br: Box<dyn AsyncRead + Unpin + Send> = Box::new(BufReader::with_capacity(BUF_CAPACITY, b_reader));
-        if use_encryption {
-            if let Some(token) = encryption_token {
-                br = Box::new(GoCompatCryptoReader::new(br, token));
-            } else {
-                tracing::warn!("encryption enabled but no token provided, skipping");
-            }
-        }
-        Box::new(SnappyReader::new(br))
-    } else {
-        let mut br: Box<dyn AsyncRead + Unpin + Send> = Box::new(BufReader::with_capacity(BUF_CAPACITY, b_reader));
-        if use_encryption {
-            if let Some(token) = encryption_token {
-                br = Box::new(GoCompatCryptoReader::new(br, token));
-            } else {
-                tracing::warn!("encryption enabled but no token provided, skipping");
-            }
-        }
-        br
-    };
-
-    let b_writer: Box<dyn AsyncWrite + Unpin + Send> = if use_compression {
-        let mut bw: Box<dyn AsyncWrite + Unpin + Send> = Box::new(BufWriter::with_capacity(BUF_CAPACITY, b_writer));
-        if use_encryption {
-            if let Some(token) = encryption_token {
-                bw = Box::new(GoCompatCryptoWriter::new(bw, token));
-            } else {
-                tracing::warn!("encryption enabled but no token provided, skipping");
-            }
-        }
-        Box::new(SnappyWriter::new(bw))
-    } else {
-        let mut bw: Box<dyn AsyncWrite + Unpin + Send> = Box::new(BufWriter::with_capacity(BUF_CAPACITY, b_writer));
-        if use_encryption {
-            if let Some(token) = encryption_token {
-                bw = Box::new(GoCompatCryptoWriter::new(bw, token));
-            } else {
-                tracing::warn!("encryption enabled but no token provided, skipping");
-            }
-        }
-        bw
-    };
+    // Use enum dispatch instead of Box<dyn> to eliminate vtable overhead
+    // and enable full monomorphization for each (encryption, compression) combo.
+    let b_reader = make_reader(b_reader, use_encryption, use_compression, encryption_token);
+    let b_writer = make_writer(b_writer, use_encryption, use_compression, encryption_token);
 
     let mut b_joined = tokio::io::join(b_reader, b_writer);
 
@@ -132,6 +87,164 @@ where
                 | std::io::ErrorKind::NotConnected
         ) => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enum-dispatch helpers that replace Box<dyn AsyncRead/AsyncWrite>
+// ---------------------------------------------------------------------------
+
+type BufR<R> = BufReader<R>;
+type CryptR<R> = GoCompatCryptoReader<R>;
+type CompR<R> = SnappyReader<R>;
+type BufW<R> = BufWriter<R>;
+type CryptW<R> = GoCompatCryptoWriter<R>;
+type CompW<R> = SnappyWriter<R>;
+
+// Four reader layouts — each fully monomorphized.
+enum ReaderStack<R>
+where
+    R: AsyncRead + Unpin + Send,
+{
+    Plain(BufR<R>),
+    Encrypted(CryptR<BufR<R>>),
+    Compressed(CompR<BufR<R>>),
+    Both(CompR<CryptR<BufR<R>>>),
+}
+
+impl<R: AsyncRead + Unpin + Send> AsyncRead for ReaderStack<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(r) => std::pin::Pin::new(r).poll_read(cx, buf),
+            Self::Encrypted(r) => std::pin::Pin::new(r).poll_read(cx, buf),
+            Self::Compressed(r) => std::pin::Pin::new(r).poll_read(cx, buf),
+            Self::Both(r) => std::pin::Pin::new(r).poll_read(cx, buf),
+        }
+    }
+}
+
+fn make_reader<R>(
+    reader: R,
+    use_encryption: bool,
+    use_compression: bool,
+    encryption_token: Option<&str>,
+) -> ReaderStack<R>
+where
+    R: AsyncRead + Unpin + Send,
+{
+    match (use_compression, use_encryption, encryption_token) {
+        (false, false, _) => ReaderStack::Plain(BufReader::with_capacity(BUF_CAPACITY, reader)),
+        (false, true, Some(token)) => ReaderStack::Encrypted(GoCompatCryptoReader::new(
+            BufReader::with_capacity(BUF_CAPACITY, reader),
+            token,
+        )),
+        (false, true, None) => {
+            tracing::warn!("encryption enabled but no token provided, skipping");
+            ReaderStack::Plain(BufReader::with_capacity(BUF_CAPACITY, reader))
+        }
+        (true, false, _) => ReaderStack::Compressed(SnappyReader::new(
+            BufReader::with_capacity(BUF_CAPACITY, reader),
+        )),
+        (true, true, Some(token)) => ReaderStack::Both(SnappyReader::new(GoCompatCryptoReader::new(
+            BufReader::with_capacity(BUF_CAPACITY, reader),
+            token,
+        ))),
+        (true, true, None) => {
+            tracing::warn!("encryption enabled but no token provided, skipping");
+            ReaderStack::Compressed(SnappyReader::new(
+                BufReader::with_capacity(BUF_CAPACITY, reader),
+            ))
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+// Four writer layouts — each fully monomorphized.
+enum WriterStack<R>
+where
+    R: AsyncWrite + Unpin + Send,
+{
+    Plain(BufW<R>),
+    Encrypted(CryptW<BufW<R>>),
+    Compressed(CompW<BufW<R>>),
+    Both(Box<CompW<CryptW<BufW<R>>>>),
+}
+
+impl<R: AsyncWrite + Unpin + Send> AsyncWrite for WriterStack<R> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+            Self::Encrypted(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+            Self::Compressed(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+            Self::Both(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(w) => std::pin::Pin::new(w).poll_flush(cx),
+            Self::Encrypted(w) => std::pin::Pin::new(w).poll_flush(cx),
+            Self::Compressed(w) => std::pin::Pin::new(w).poll_flush(cx),
+            Self::Both(w) => std::pin::Pin::new(w).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+            Self::Encrypted(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+            Self::Compressed(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+            Self::Both(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+        }
+    }
+}
+
+fn make_writer<R>(
+    writer: R,
+    use_encryption: bool,
+    use_compression: bool,
+    encryption_token: Option<&str>,
+) -> WriterStack<R>
+where
+    R: AsyncWrite + Unpin + Send,
+{
+    match (use_compression, use_encryption, encryption_token) {
+        (false, false, _) => WriterStack::Plain(BufWriter::with_capacity(BUF_CAPACITY, writer)),
+        (false, true, Some(token)) => WriterStack::Encrypted(GoCompatCryptoWriter::new(
+            BufWriter::with_capacity(BUF_CAPACITY, writer),
+            token,
+        )),
+        (false, true, None) => {
+            tracing::warn!("encryption enabled but no token provided, skipping");
+            WriterStack::Plain(BufWriter::with_capacity(BUF_CAPACITY, writer))
+        }
+        (true, false, _) => WriterStack::Compressed(SnappyWriter::new(
+            BufWriter::with_capacity(BUF_CAPACITY, writer),
+        )),
+        (true, true, Some(token)) => WriterStack::Both(Box::new(SnappyWriter::new(GoCompatCryptoWriter::new(
+            BufWriter::with_capacity(BUF_CAPACITY, writer),
+            token,
+        )))),
+        (true, true, None) => {
+            tracing::warn!("encryption enabled but no token provided, skipping");
+            WriterStack::Compressed(SnappyWriter::new(
+                BufWriter::with_capacity(BUF_CAPACITY, writer),
+            ))
+        }
     }
 }
 
