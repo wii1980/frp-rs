@@ -1,8 +1,8 @@
 use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter, SnappyReader, SnappyWriter};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
 
-const BUF_CAPACITY: usize = 64 * 1024;
-const COPY_BUF_SIZE: usize = 64 * 1024;
+const BUF_CAPACITY: usize = 256 * 1024;  // 256KB buffer capacity
+const COPY_BUF_SIZE: usize = 256 * 1024;  // 256KB copy buffer size
 
 /// Treat these IO error kinds as a normal peer-closed outcome rather than a
 /// failure. Both sides closing at slightly different moments (e.g. RST after
