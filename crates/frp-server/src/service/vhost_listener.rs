@@ -21,6 +21,7 @@ pub(super) async fn run_vhost_http_listener(
     loop {
         match listener.accept().await {
             Ok((conn, peer_addr)) => {
+                let _ = conn.set_nodelay(true);
                 tracing::debug!(peer = %peer_addr, "vhost http connection");
 
                 let routes = http_routes.clone();
@@ -124,6 +125,7 @@ pub(super) async fn run_vhost_https_listener(
     loop {
         match listener.accept().await {
             Ok((conn, peer_addr)) => {
+                let _ = conn.set_nodelay(true);
                 tracing::debug!(peer = %peer_addr, "vhost HTTPS connection");
 
                 let routes = http_routes.clone();
@@ -237,6 +239,7 @@ pub(super) async fn run_tcpmux_http_connect_listener(
     loop {
         match listener.accept().await {
             Ok((conn, peer_addr)) => {
+                let _ = conn.set_nodelay(true);
                 tracing::debug!(peer = %peer_addr, "tcpmux connection accepted");
                 let routes = http_routes.clone();
                 tokio::spawn(async move {

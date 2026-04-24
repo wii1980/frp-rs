@@ -6,7 +6,7 @@ use frp_common::msg;
 use frp_common::transport::tls as tls_transport;
 use frp_common::transport::QuicListener;
 use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use crate::control::OutMsg;
 use crate::control_manager::ControlManager;
 use crate::nat_hole::NatHoleCoordinator;
@@ -17,6 +17,13 @@ use crate::proxy_registry::ProxyRegistry;
 /// Route a stream based on its first byte (work conn, visitor conn, or control).
 ///
 /// Works for TLS streams, yamux sub-streams, and any other `AsyncRead + AsyncWrite` stream.
+///
+/// For work connections we use `BufReader` only to peek the first byte and read
+/// the `NewWorkConn` message, then extract the raw inner stream via
+/// `into_inner()` before delivering to the pool. This avoids passing the
+/// `BufReader` wrapper (with its internal buffer) to the bridge, eliminating
+/// potential TLS record buffering overhead during the subsequent
+/// `StartWorkConn` write → `join` data-copy phase.
 pub(super) async fn route_stream<S>(
     stream: S,
     cm: Arc<ControlManager>,
@@ -31,10 +38,9 @@ pub(super) async fn route_stream<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let mut stream = tokio::io::BufReader::new(stream);
+    let mut buf_stream = tokio::io::BufReader::new(stream);
     let first_byte = {
-        use tokio::io::AsyncBufReadExt;
-        let header = stream.fill_buf().await?;
+        let header = buf_stream.fill_buf().await?;
         if header.is_empty() {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "empty stream").into());
         }
@@ -44,7 +50,7 @@ where
     match first_byte {
         msg::TYPE_NEW_WORK_CONN => {
             tracing::debug!("TLS stream: work connection");
-            let (msg_type, payload) = msg::read_raw(&mut stream).await?;
+            let (msg_type, payload) = msg::read_raw(&mut buf_stream).await?;
             if msg_type != msg::TYPE_NEW_WORK_CONN {
                 anyhow::bail!("expected NewWorkConn, got type {msg_type:#x}");
             }
@@ -58,16 +64,18 @@ where
                 return Ok(());
             };
 
+            // Extract raw inner stream (discarding BufReader's internal buffer)
+            // so the bridge gets the unwrapped TlsStream, not a BufReader<TlsStream>.
             let pool = control.pool().clone();
-            pool.deliver(Box::new(stream));
+            pool.deliver(Box::new(buf_stream.into_inner()));
             Ok(())
         }
         msg::TYPE_NEW_VISITOR_CONN => {
-            handle_stcp_visitor_connection_tls(stream, cm, pr).await
+            handle_stcp_visitor_connection_tls(buf_stream, cm, pr).await
         }
         _ => {
             handle_generic_control_connection(
-                stream, cm, pm, pr, verifier, nat_hole,
+                buf_stream, cm, pm, pr, verifier, nat_hole,
                 vhost_http_port, vhost_https_port, token,
             ).await
         }

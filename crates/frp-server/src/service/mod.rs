@@ -154,6 +154,7 @@ impl Service {
                 result = listener.accept() => {
                     match result {
                         Ok((stream, peer_addr)) => {
+                            let _ = stream.set_nodelay(true);
                             tracing::info!(peer = %peer_addr, "new connection");
 
                             let cm = self.control_manager.clone();

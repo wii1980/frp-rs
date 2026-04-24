@@ -187,12 +187,10 @@ async fn bridge_user_to_work_conn(
     // keeps the pool warm. No explicit request needed — replenish_pool()
     // below handles it.
 
-    let pool_wait_start = std::time::Instant::now();
     let mut work_conn = pool
         .take(Duration::from_secs(10))
         .await
         .ok_or_else(|| anyhow::anyhow!("timed out waiting for work conn"))?;
-    let pool_wait = pool_wait_start.elapsed();
 
     control.replenish_pool();
 
@@ -211,7 +209,6 @@ async fn bridge_user_to_work_conn(
     };
     msg::write_msg(&mut work_conn, msg::TYPE_START_WORK_CONN, &start).await?;
 
-    tracing::debug!(proxy = %proxy_name, ?pool_wait, "work conn acquired");
     tracing::debug!(proxy = %proxy_name, use_encryption, use_compression, "bridging user<->work conn");
 
     if use_encryption || use_compression {
