@@ -363,11 +363,8 @@ async fn run_initiate_work_conn(
 
     let stream = connector.connect(server_addr).await?;
 
-    // Go frp uses the work connection sequentially: write NewWorkConn then
-    // read StartWorkConn on the same stream without split. We follow the
-    // same pattern to avoid the Arc<Mutex<>> overhead of tokio::io::split
-    // on TlsStream, which causes ~80ms read latency per work connection.
-    let mut stream = stream;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+
     let mut new_work_conn = msg::NewWorkConn {
         run_id: Some(run_id.to_string()),
         privilege_key: None,
@@ -378,9 +375,9 @@ async fn run_initiate_work_conn(
         .set_new_work_conn(&mut new_work_conn)
         .map_err(|e| anyhow::anyhow!(e))?;
 
-    msg::write_msg(&mut stream, msg::TYPE_NEW_WORK_CONN, &new_work_conn).await?;
+    msg::write_msg(&mut writer, msg::TYPE_NEW_WORK_CONN, &new_work_conn).await?;
 
-    let (msg_type, payload) = msg::read_raw(&mut stream).await?;
+    let (msg_type, payload) = msg::read_raw(&mut reader).await?;
     if msg_type != msg::TYPE_START_WORK_CONN {
         anyhow::bail!("expected StartWorkConn, got type {msg_type:#x}");
     }
@@ -412,9 +409,6 @@ async fn run_initiate_work_conn(
     let wrapper = ProxyWrapper::new(proxy_config.clone());
     let proxy_type = proxy_config.r#type.clone();
 
-    // Split the stream for bidirectional copy operation.
-    let (reader, writer) = tokio::io::split(stream);
-
     if proxy_type == "udp" || proxy_type == "sudp" {
         let stream = reader.unsplit(writer);
         crate::proxy_wrapper::in_udp_work_conn(
@@ -425,10 +419,14 @@ async fn run_initiate_work_conn(
     } else {
         let local_addr = wrapper.local_addr();
 
+        tracing::info!(proxy = %proxy_name, local = %local_addr, "connecting to local service");
+
         let local_conn = TcpStream::connect(&local_addr).await.map_err(|e| {
             tracing::error!(proxy = %proxy_name, target = %local_addr, error = %e, "local connect failed");
             anyhow::anyhow!("failed to connect to local service {local_addr}: {e}")
         })?;
+
+        tracing::info!(proxy = %proxy_name, local = %local_addr, "local connection established, starting join");
 
         wrapper.connection_opened();
 
