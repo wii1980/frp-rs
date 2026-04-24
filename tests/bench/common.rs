@@ -654,34 +654,52 @@ pub async fn measure_tcp_throughput(
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
+    let last_error = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+
     // Retry loop: if measured data is < 50% of expected, retry up to 3 times
     for attempt in 0..3 {
-        let stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).await?;
+        let stream = match TcpStream::connect(format!("127.0.0.1:{proxy_port}")).await {
+            Ok(s) => s,
+            Err(e) => {
+                *last_error.lock().unwrap() = Some(format!("connect attempt {}: {e}", attempt + 1));
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
         stream.set_nodelay(true)?;
 
         let start = Instant::now();
-        let received = run_echo_transfer(stream, total_bytes, chunk_size).await?;
+        let received = match run_echo_transfer(stream, total_bytes, chunk_size).await {
+            Ok(r) => r,
+            Err(e) => {
+                *last_error.lock().unwrap() = Some(format!("echo transfer attempt {}: {e}", attempt + 1));
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
         let elapsed = start.elapsed();
 
         if received >= total_bytes / 2 {
             return Ok(ThroughputResult::new(received, elapsed));
         }
 
-        eprintln!(
-            "  WARNING: attempt {} got {}/{} bytes ({:.0}%), retrying...",
+        *last_error.lock().unwrap() = Some(format!(
+            "attempt {} got {}/{} bytes ({:.0}%)",
             attempt + 1,
             received,
             total_bytes,
             received as f64 / total_bytes as f64 * 100.0,
-        );
+        ));
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
     // Final attempt without retry check
-    let stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).await?;
+    let stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).await
+        .map_err(|e| anyhow::anyhow!("final connect failed: {e} (last error: {:?})", *last_error.lock().unwrap()))?;
     stream.set_nodelay(true)?;
     let start = Instant::now();
-    let received = run_echo_transfer(stream, total_bytes, chunk_size).await?;
+    let received = run_echo_transfer(stream, total_bytes, chunk_size).await
+        .map_err(|e| anyhow::anyhow!("final echo transfer failed: {e} (last error: {:?})", *last_error.lock().unwrap()))?;
     let elapsed = start.elapsed();
 
     Ok(ThroughputResult::new(received, elapsed))
