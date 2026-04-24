@@ -6,6 +6,8 @@ use snap::raw::Decoder;
 use snap::write::FrameEncoder;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::buffer_pool;
+
 // ---------------------------------------------------------------------------
 // Xerial framing format constants
 // ---------------------------------------------------------------------------
@@ -35,14 +37,18 @@ pub struct SnappyReader<R> {
 
 impl<R: AsyncRead + Unpin> SnappyReader<R> {
     pub fn new(inner: R) -> Self {
+        // Get buffers from pool
+        let mut read_buf = buffer_pool::get_sized_buffer(256 * 1024);
+        read_buf.resize(256 * 1024, 0); // Ensure correct size
+        
         Self {
             inner,
-            compressed_buf: Vec::with_capacity(128 * 1024),
+            compressed_buf: Vec::with_capacity(256 * 1024),  // 256KB compressed buffer
             compressed_start: 0,
-            decompressed_buf: Vec::with_capacity(128 * 1024),
+            decompressed_buf: Vec::with_capacity(512 * 1024), // 512KB decompressed buffer
             decompressed_pos: 0,
-            decode_block_buf: Vec::with_capacity(64 * 1024),
-            read_buf: vec![0u8; 65536],
+            decode_block_buf: Vec::with_capacity(128 * 1024), // 128KB decode buffer
+            read_buf,
             header_done: false,
             decoder: Decoder::new(),
             eof: false,
@@ -201,20 +207,32 @@ impl<R: AsyncRead + Unpin> AsyncRead for SnappyReader<R> {
 // SnappyWriter
 // ---------------------------------------------------------------------------
 
+/// Minimum uncompressed bytes to accumulate before flushing through the snappy
+/// encoder. Batching small writes into fewer, larger frames dramatically
+/// reduces per-frame overhead (header + CRC) and avoids the 37× throughput
+/// regression seen with many tiny writes.
+const WRITE_BUFFER_THRESHOLD: usize = 32 * 1024;
+
+/// Hard cap on `write_buf` growth. Beyond this size we force-encode
+/// immediately to prevent unbounded memory accumulation under backpressure.
+const MAX_WRITE_BUF: usize = 256 * 1024;
+
 pub struct SnappyWriter<W> {
     inner: W,
     encoder: FrameEncoder<Vec<u8>>,
     pending: Vec<u8>,
     pending_pos: usize,
+    write_buf: Vec<u8>,
 }
 
 impl<W: AsyncWrite + Unpin> SnappyWriter<W> {
     pub fn new(inner: W) -> Self {
         Self {
             inner,
-            encoder: FrameEncoder::new(Vec::with_capacity(64 * 1024)),
-            pending: Vec::with_capacity(64 * 1024),
+            encoder: FrameEncoder::new(Vec::with_capacity(256 * 1024)),
+            pending: Vec::with_capacity(256 * 1024),
             pending_pos: 0,
+            write_buf: Vec::with_capacity(WRITE_BUFFER_THRESHOLD),
         }
     }
 
@@ -225,6 +243,25 @@ impl<W: AsyncWrite + Unpin> SnappyWriter<W> {
             self.pending.extend_from_slice(inner_vec);
             inner_vec.clear();
         }
+    }
+
+    fn drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        while self.pending_pos < self.pending.len() {
+            match Pin::new(&mut self.inner)
+                .poll_write(cx, &self.pending[self.pending_pos..])
+            {
+                Poll::Ready(Ok(n)) => {
+                    self.pending_pos += n;
+                    if self.pending_pos == self.pending.len() {
+                        self.pending.clear();
+                        self.pending_pos = 0;
+                    }
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -240,41 +277,20 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for SnappyWriter<W> {
             return Poll::Ready(Ok(0));
         }
 
-        // Drain pending data first.
-        while this.pending_pos < this.pending.len() {
-            match Pin::new(&mut this.inner)
-                .poll_write(cx, &this.pending[this.pending_pos..])
-            {
-                Poll::Ready(Ok(n)) => {
-                    this.pending_pos += n;
-                    if this.pending_pos == this.pending.len() {
-                        this.pending.clear();
-                        this.pending_pos = 0;
-                    }
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
+        // Drain any previously-encoded pending data first.
+        if let Poll::Ready(Err(e)) = this.drain_pending(cx) {
+            return Poll::Ready(Err(e));
         }
 
-        this.encoder.write_all(buf)?;
-        this.take_encoder_output();
+        // Buffer incoming data.
+        this.write_buf.extend_from_slice(buf);
 
-        // Drain new pending data.
-        while this.pending_pos < this.pending.len() {
-            match Pin::new(&mut this.inner)
-                .poll_write(cx, &this.pending[this.pending_pos..])
-            {
-                Poll::Ready(Ok(n)) => {
-                    this.pending_pos += n;
-                    if this.pending_pos == this.pending.len() {
-                        this.pending.clear();
-                        this.pending_pos = 0;
-                    }
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
+        if this.write_buf.len() >= WRITE_BUFFER_THRESHOLD
+            || this.write_buf.len() >= MAX_WRITE_BUF
+        {
+            this.encoder.write_all(&this.write_buf)?;
+            this.write_buf.clear();
+            this.take_encoder_output();
         }
 
         Poll::Ready(Ok(buf.len()))
@@ -286,26 +302,19 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for SnappyWriter<W> {
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
 
+        if !this.write_buf.is_empty() {
+            this.encoder.write_all(&this.write_buf)?;
+            this.write_buf.clear();
+        }
+
         this.encoder.flush()?;
         this.take_encoder_output();
 
-        while this.pending_pos < this.pending.len() {
-            match Pin::new(&mut this.inner)
-                .poll_write(cx, &this.pending[this.pending_pos..])
-            {
-                Poll::Ready(Ok(n)) => {
-                    this.pending_pos += n;
-                    if this.pending_pos == this.pending.len() {
-                        this.pending.clear();
-                        this.pending_pos = 0;
-                    }
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
+        match this.drain_pending(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_flush(cx),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
         }
-
-        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(
@@ -314,26 +323,30 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for SnappyWriter<W> {
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
 
+        if !this.write_buf.is_empty() {
+            this.encoder.write_all(&this.write_buf)?;
+            this.write_buf.clear();
+        }
+
         this.encoder.flush()?;
         this.take_encoder_output();
 
-        while this.pending_pos < this.pending.len() {
-            match Pin::new(&mut this.inner)
-                .poll_write(cx, &this.pending[this.pending_pos..])
-            {
-                Poll::Ready(Ok(n)) => {
-                    this.pending_pos += n;
-                    if this.pending_pos == this.pending.len() {
-                        this.pending.clear();
-                        this.pending_pos = 0;
-                    }
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
+        match this.drain_pending(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
         }
+    }
+}
 
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+impl<R> Drop for SnappyReader<R> {
+    fn drop(&mut self) {
+        // Return read buffer to pool
+        if !self.read_buf.is_empty() {
+            buffer_pool::return_buffer(std::mem::take(&mut self.read_buf));
+        }
+        // Note: Other buffers (compressed_buf, decompressed_buf, decode_block_buf)
+        // are also good candidates for pooling but are less frequently allocated
     }
 }
 
