@@ -28,7 +28,7 @@ async fn test_udp_rust_server_go_client() {
     tokio::time::sleep(Duration::from_secs(4)).await;
 
     for i in 0..3 {
-        test_udp_proxy_data(ports.proxy_port)
+        test_udp_proxy_data_with_retry(ports.proxy_port, 5)
             .await
             .unwrap_or_else(|e| panic!("UDP proxy test {i} failed: {e}"));
         tracing::info!(case = i, "UDP test case passed");

@@ -928,7 +928,6 @@ bindAddr = "127.0.0.1"
 bindPort = {frps_port}
 proxyBindAddr = "127.0.0.1"
 transport.tcpMux = {tcp_mux}
-transport.maxPoolCount = 200
 log.level = "warn"
 "#,
         frps_port = ports.frps_port,
@@ -944,7 +943,6 @@ bindPort = {frps_port}
 proxyBindAddr = "127.0.0.1"
 transport.tcpMux = false
 transport.tls.force = true
-transport.maxPoolCount = 200
 log.level = "warn"
 "#,
         frps_port = ports.frps_port,

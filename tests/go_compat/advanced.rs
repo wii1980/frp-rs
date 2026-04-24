@@ -109,7 +109,7 @@ async fn test_concurrent_connections() {
 
     tokio::time::sleep(Duration::from_secs(4)).await;
 
-    super::common::test_concurrent_connections(ports.proxy_port, 10)
+    test_concurrent_connections_with_retry(ports.proxy_port, 10, 5)
         .await
         .expect("concurrent connections test failed");
 

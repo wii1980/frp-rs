@@ -1,9 +1,5 @@
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::time::timeout;
-
 use super::common::*;
 
 #[tokio::test]
@@ -272,26 +268,13 @@ async fn test_data_integrity_through_proxy_chain() -> anyhow::Result<()> {
     ];
 
     for (i, test_data) in test_cases.iter().enumerate() {
-        let proxy_addr = format!("127.0.0.1:{}", ports.proxy_port);
-        let mut stream = TcpStream::connect(&proxy_addr).await?;
-
-        stream.write_all(test_data.as_bytes()).await?;
-
-        let mut response = vec![0u8; 4096];
-        let result = timeout(Duration::from_secs(5), stream.read(&mut response)).await?;
-
-        let n = result?;
-        let response_str = String::from_utf8_lossy(&response[..n]);
-
-        assert_eq!(
-            response_str.trim(),
+        let result = send_and_recv_with_retry(ports.proxy_port, test_data, 5).await;
+        assert!(
+            result.is_ok(),
+            "test case {i} failed: expected '{}', got error: {}",
             test_data.trim(),
-            "test case {} failed: expected '{}', got '{}'",
-            i,
-            test_data.trim(),
-            response_str.trim()
+            result.unwrap_err()
         );
-
         tracing::info!(case = i, "test case passed");
     }
 

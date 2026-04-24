@@ -152,7 +152,7 @@ async fn bench_perf_concurrent_rust_500() -> anyhow::Result<()> {
     bench_init("perf_concurrent_rust_500");
 
     let (result, mut server, mut client) =
-        run_concurrent_test_rust(&PORTS_PERF_CONCURRENT_RUST_500, 500, Some(200)).await?;
+        run_concurrent_test_rust(&PORTS_PERF_CONCURRENT_RUST_500, 500, Some(1)).await?;
 
     print_conn_result("Rust 500 concurrent", &result);
     print_json_conn("perf_concurrent_rust_500", "rust", &result);

@@ -222,13 +222,28 @@ impl Control {
         // Mirror that behavior here so subsequent messages are encrypted.
         let token = self.config.auth.token.clone();
         let mut reader = GoCompatCryptoReader::new(reader, &token);
-        let mut writer = GoCompatCryptoWriter::new(writer, &token);
+        // Wrap writer in BufWriter to coalesce small writes (type + length + payload)
+        // into a single TCP segment. Without this, each message sends 3+ TCP
+        // writes, becoming a serial bottleneck under high concurrency.
+        let writer = GoCompatCryptoWriter::new(writer, &token);
+        let mut writer = tokio::io::BufWriter::with_capacity(4096, writer);
 
         let proxy_manager = self.proxy_manager.read().await;
         for proxy in proxy_manager.list() {
             self.new_proxy(&mut writer, proxy).await?;
         }
         drop(proxy_manager);
+
+        // Prefetch work connections: request pool_count connections to avoid latency
+        // on first user connection. This mirrors server's prefetch_pool() behavior.
+        let pool_count = self.config.transport.pool_count;
+        if pool_count > 0 {
+            for _ in 0..pool_count {
+                let req = msg::ReqWorkConn {};
+                msg::write_msg(&mut writer, msg::TYPE_REQ_WORK_CONN, &req).await?;
+            }
+            tracing::debug!(count = pool_count, "prefetched work connections");
+        }
 
         self.run(&mut reader, &mut writer).await
     }

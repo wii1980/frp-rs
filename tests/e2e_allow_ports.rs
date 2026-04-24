@@ -7,7 +7,10 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-use common::{allocate_port, bin_path, start_echo_server, wait_for_port, wait_for_proxy_ready, TempFiles};
+use common::{
+    allocate_port, bin_path, send_and_receive_with_retry, start_echo_server, wait_for_port,
+    wait_for_proxy_ready, TempFiles,
+};
 
 fn config_path(tag: &str, name: &str) -> std::path::PathBuf {
     common::project_root().join(format!("{name}_{tag}.toml"))
@@ -114,33 +117,12 @@ async fn test_allow_ports_in_range() {
     wait_for_proxy_ready(proxy_port, "PROBE\r\n", 10).await;
 
     // Connect and verify echo works
-    let mut stream = timeout(
-        Duration::from_secs(5),
-        TcpStream::connect(format!("127.0.0.1:{proxy_port}")),
-    )
-    .await
-    .expect("connection timeout")
-    .expect("failed to connect to proxy");
-
-    let test_data = "Hello allow_ports in range\r\n";
-    stream
-        .write_all(test_data.as_bytes())
-        .await
-        .expect("failed to send data");
-
-    let mut buf = vec![0u8; 4096];
-    let n = timeout(Duration::from_secs(5), stream.read(&mut buf))
-        .await
-        .expect("read timeout")
-        .expect("failed to read response");
-
-    assert!(n > 0, "received 0 bytes from proxy");
-    let response = String::from_utf8_lossy(&buf[..n]);
-    assert_eq!(response.trim(), test_data.trim(), "response mismatch");
+    let test_data = "Hello allow_ports in range";
+    let response = send_and_receive_with_retry(proxy_port, test_data, 5).await;
+    assert_eq!(response, test_data, "response mismatch");
     tracing::info!("allow_ports IN range test passed!");
 
     // Cleanup
-    drop(stream);
     frpc.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();

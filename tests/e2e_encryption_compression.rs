@@ -9,7 +9,8 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use common::{
-    allocate_port, bin_path, start_echo_server, wait_for_port, wait_for_proxy_ready, TempFiles,
+    allocate_port, bin_path, send_and_receive_large_with_retry, send_and_receive_with_retry,
+    start_echo_server, wait_for_port, wait_for_proxy_ready, TempFiles,
 };
 
 // ---------------------------------------------------------------------------
@@ -223,61 +224,17 @@ async fn test_tcp_proxy_encryption() {
         .await
         .expect("failed to start frpc");
 
-    let proxy_addr = format!("127.0.0.1:{}", ports.proxy);
-    let mut stream = match timeout(Duration::from_secs(5), TcpStream::connect(&proxy_addr)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("failed to connect to proxy: {e}");
-        }
-        Err(_) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("connection timeout");
-        }
-    };
+    let test_data = "Hello encryption E2E";
+    let response =
+        send_and_receive_with_retry(ports.proxy, test_data, 5).await;
 
-    let test_data = "Hello encryption E2E\r\n";
-    stream
-        .write_all(test_data.as_bytes())
-        .await
-        .expect("failed to send data");
-
-    let mut buf = vec![0u8; 4096];
-    match timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => {
-            let response = String::from_utf8_lossy(&buf[..n]);
-            assert_eq!(
-                response.trim(),
-                test_data.trim(),
-                "encrypted response mismatch"
-            );
-        }
-        Ok(Ok(_)) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("received 0 bytes");
-        }
-        Ok(Err(e)) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("read error: {e}");
-        }
-        Err(_) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("response timeout");
-        }
-    }
+    assert_eq!(
+        response,
+        test_data,
+        "encrypted response mismatch",
+    );
 
     tracing::info!("TCP proxy encryption test passed!");
-    drop(stream);
     frpc.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();
@@ -342,61 +299,17 @@ async fn test_tcp_proxy_compression() {
         .await
         .expect("failed to start frpc");
 
-    let proxy_addr = format!("127.0.0.1:{}", ports.proxy);
-    let mut stream = match timeout(Duration::from_secs(5), TcpStream::connect(&proxy_addr)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("failed to connect to proxy: {e}");
-        }
-        Err(_) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("connection timeout");
-        }
-    };
+    let test_data = "Hello compression E2E";
+    let response =
+        send_and_receive_with_retry(ports.proxy, test_data, 5).await;
 
-    let test_data = "Hello compression E2E\r\n";
-    stream
-        .write_all(test_data.as_bytes())
-        .await
-        .expect("failed to send data");
-
-    let mut buf = vec![0u8; 4096];
-    match timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => {
-            let response = String::from_utf8_lossy(&buf[..n]);
-            assert_eq!(
-                response.trim(),
-                test_data.trim(),
-                "compressed response mismatch"
-            );
-        }
-        Ok(Ok(_)) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("received 0 bytes");
-        }
-        Ok(Err(e)) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("read error: {e}");
-        }
-        Err(_) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("response timeout");
-        }
-    }
+    assert_eq!(
+        response,
+        test_data,
+        "compressed response mismatch",
+    );
 
     tracing::info!("TCP proxy compression test passed!");
-    drop(stream);
     frpc.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();
@@ -462,61 +375,17 @@ async fn test_tcp_proxy_encryption_and_compression() {
         .await
         .expect("failed to start frpc");
 
-    let proxy_addr = format!("127.0.0.1:{}", ports.proxy);
-    let mut stream = match timeout(Duration::from_secs(5), TcpStream::connect(&proxy_addr)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("failed to connect to proxy: {e}");
-        }
-        Err(_) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("connection timeout");
-        }
-    };
-
     let test_data = "Hello encryption+compression E2E\r\n";
-    stream
-        .write_all(test_data.as_bytes())
-        .await
-        .expect("failed to send data");
+    let response =
+        send_and_receive_with_retry(ports.proxy, test_data, 5).await;
 
-    let mut buf = vec![0u8; 4096];
-    match timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => {
-            let response = String::from_utf8_lossy(&buf[..n]);
-            assert_eq!(
-                response.trim(),
-                test_data.trim(),
-                "encrypted+compressed response mismatch"
-            );
-        }
-        Ok(Ok(_)) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("received 0 bytes");
-        }
-        Ok(Err(e)) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("read error: {e}");
-        }
-        Err(_) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("response timeout");
-        }
-    }
+    assert_eq!(
+        response,
+        test_data.trim(),
+        "encrypted+compressed response mismatch",
+    );
 
     tracing::info!("TCP proxy encryption+compression test passed!");
-    drop(stream);
     frpc.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();
@@ -684,68 +553,11 @@ async fn test_tcp_proxy_encryption_large_data() {
         .await
         .expect("failed to start frpc");
 
-    let proxy_addr = format!("127.0.0.1:{}", ports.proxy);
-    let mut stream = match timeout(Duration::from_secs(5), TcpStream::connect(&proxy_addr)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("failed to connect to proxy: {e}");
-        }
-        Err(_) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("connection timeout");
-        }
-    };
-
     let data = generate_large_data();
     tracing::info!(size = data.len(), "sending large encrypted data");
 
-    // Send data in one line with \n so the echo server responds
-    // Append newline so echo server flushes
-    let mut send_data = data.clone();
-    send_data.push(b'\n');
-    stream
-        .write_all(&send_data)
-        .await
-        .expect("failed to send large data");
-
-    // Read back all echoed data (data + newline)
-    let mut received = Vec::with_capacity(data.len() + 1);
-    let mut buf = vec![0u8; 8192];
-    loop {
-        match timeout(Duration::from_secs(15), stream.read(&mut buf)).await {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => {
-                received.extend_from_slice(&buf[..n]);
-                if received.len() >= data.len() + 1 {
-                    break;
-                }
-            }
-            Ok(Err(e)) => {
-                frps.kill().await.ok();
-                frpc.kill().await.ok();
-                echo_handle.abort();
-                panic!("read error: {e}");
-            }
-            Err(_) => {
-                frps.kill().await.ok();
-                frpc.kill().await.ok();
-                echo_handle.abort();
-                panic!("large data read timeout");
-            }
-        }
-    }
-
-    // Strip the trailing newline from echoed data
-    let echoed = if received.last() == Some(&b'\n') {
-        &received[..received.len() - 1]
-    } else {
-        &received[..]
-    };
+    let echoed =
+        send_and_receive_large_with_retry(ports.proxy, &data, 5).await;
 
     assert_eq!(
         echoed.len(),
@@ -757,7 +569,6 @@ async fn test_tcp_proxy_encryption_large_data() {
     assert_eq!(echoed, &data[..], "large encrypted data content mismatch");
 
     tracing::info!("TCP encryption large data test passed!");
-    drop(stream);
     frpc.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();
@@ -785,64 +596,11 @@ async fn test_tcp_proxy_compression_large_data() {
         .await
         .expect("failed to start frpc");
 
-    let proxy_addr = format!("127.0.0.1:{}", ports.proxy);
-    let mut stream = match timeout(Duration::from_secs(5), TcpStream::connect(&proxy_addr)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("failed to connect to proxy: {e}");
-        }
-        Err(_) => {
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("connection timeout");
-        }
-    };
-
     let data = generate_large_data();
     tracing::info!(size = data.len(), "sending large compressed data");
 
-    let mut send_data = data.clone();
-    send_data.push(b'\n');
-    stream
-        .write_all(&send_data)
-        .await
-        .expect("failed to send large data");
-
-    let mut received = Vec::with_capacity(data.len() + 1);
-    let mut buf = vec![0u8; 8192];
-    loop {
-        match timeout(Duration::from_secs(15), stream.read(&mut buf)).await {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => {
-                received.extend_from_slice(&buf[..n]);
-                if received.len() >= data.len() + 1 {
-                    break;
-                }
-            }
-            Ok(Err(e)) => {
-                frps.kill().await.ok();
-                frpc.kill().await.ok();
-                echo_handle.abort();
-                panic!("read error: {e}");
-            }
-            Err(_) => {
-                frps.kill().await.ok();
-                frpc.kill().await.ok();
-                echo_handle.abort();
-                panic!("large data read timeout");
-            }
-        }
-    }
-
-    let echoed = if received.last() == Some(&b'\n') {
-        &received[..received.len() - 1]
-    } else {
-        &received[..]
-    };
+    let echoed =
+        send_and_receive_large_with_retry(ports.proxy, &data, 5).await;
 
     assert_eq!(
         echoed.len(),
@@ -854,7 +612,6 @@ async fn test_tcp_proxy_compression_large_data() {
     assert_eq!(echoed, &data[..], "large compressed data content mismatch");
 
     tracing::info!("TCP compression large data test passed!");
-    drop(stream);
     frpc.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();

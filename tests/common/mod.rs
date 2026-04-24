@@ -115,6 +115,146 @@ pub async fn wait_for_proxy_ready(proxy_port: u16, probe_data: &str, timeout_sec
     panic!("proxy on port {proxy_port} not ready after {timeout_secs}s");
 }
 
+/// Connect to a TCP proxy, send a message, and read the response.
+/// On I/O errors (e.g. connection reset) the caller will typically retry.
+pub async fn try_send_recv(proxy_port: u16, msg: &str) -> Result<String, anyhow::Error> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::time::timeout;
+
+    let mut stream = timeout(
+        Duration::from_secs(5),
+        TcpStream::connect(format!("127.0.0.1:{proxy_port}")),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect timeout"))?
+    .map_err(|e| anyhow::anyhow!("connect failed: {e}"))?;
+
+    stream
+        .write_all(format!("{msg}\n").as_bytes())
+        .await
+        .map_err(|e| anyhow::anyhow!("write failed: {e}"))?;
+
+    let mut buf = vec![0u8; 256];
+    let n = timeout(Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .map_err(|_| anyhow::anyhow!("read timeout"))?
+        .map_err(|e| anyhow::anyhow!("read failed: {e}"))?;
+
+    Ok(String::from_utf8_lossy(&buf[..n]).trim().to_string())
+}
+
+/// Connect to a TCP proxy, send a message with a trailing newline, and read
+/// all data back. Returns the raw bytes (excluding the trailing newline from
+/// the echoed response, if present).
+pub async fn try_send_recv_large(proxy_port: u16, data: &[u8]) -> Result<Vec<u8>, anyhow::Error> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::time::timeout;
+
+    let mut stream = timeout(
+        Duration::from_secs(5),
+        TcpStream::connect(format!("127.0.0.1:{proxy_port}")),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect timeout"))?
+    .map_err(|e| anyhow::anyhow!("connect failed: {e}"))?;
+
+    let mut send_data = data.to_vec();
+    send_data.push(b'\n');
+    stream
+        .write_all(&send_data)
+        .await
+        .map_err(|e| anyhow::anyhow!("write failed: {e}"))?;
+
+    let expected = data.len() + 1;
+    let mut received = Vec::with_capacity(expected);
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let n = timeout(Duration::from_secs(15), stream.read(&mut buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("read timeout"))?
+            .map_err(|e| anyhow::anyhow!("read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        received.extend_from_slice(&buf[..n]);
+        if received.len() >= expected {
+            break;
+        }
+    }
+
+    if received.is_empty() {
+        return Err(anyhow::anyhow!("received 0 bytes"));
+    }
+
+    // Strip trailing newline
+    if received.last() == Some(&b'\n') {
+        received.truncate(received.len() - 1);
+    }
+
+    Ok(received)
+}
+
+/// Send large data to a TCP proxy and read all data back, retrying up to
+/// `max_attempts` times on transient I/O errors.
+pub async fn send_and_receive_large_with_retry(
+    proxy_port: u16,
+    data: &[u8],
+    max_attempts: usize,
+) -> Vec<u8> {
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..max_attempts {
+        match try_send_recv_large(proxy_port, data).await {
+            Ok(resp) => return resp,
+            Err(e) => {
+                tracing::warn!(
+                    attempt,
+                    port = proxy_port,
+                    error = %e,
+                    "send_and_receive_large_with_retry retrying",
+                );
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    panic!(
+        "send_and_receive_large_with_retry failed after {max_attempts} attempts, last error: {:?}",
+        last_err,
+    );
+}
+
+/// Send data to a TCP proxy and read the response, retrying up to
+/// `max_attempts` times on transient I/O errors (e.g. `ConnectionReset`
+/// when the server's work-conn pool has not finished draining yet).
+pub async fn send_and_receive_with_retry(
+    proxy_port: u16,
+    msg: &str,
+    max_attempts: usize,
+) -> String {
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..max_attempts {
+        match try_send_recv(proxy_port, msg).await {
+            Ok(resp) => return resp,
+            Err(e) => {
+                tracing::warn!(
+                    attempt,
+                    port = proxy_port,
+                    error = %e,
+                    "send_and_receive_with_retry retrying",
+                );
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    panic!(
+        "send_and_receive_with_retry failed after {max_attempts} attempts, last error: {:?}",
+        last_err,
+    );
+}
+
 pub async fn start_echo_server(echo_port: u16) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;

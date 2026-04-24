@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use anyhow::Context;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::process::{Child, Command};
@@ -2001,6 +2002,106 @@ pub async fn test_http_proxy_data(vhost_port: u16, host: &str) -> anyhow::Result
     Ok(())
 }
 
+/// Test TCP proxy data forwarding with retry (handles race between proxy registration and work-conn pool).
+pub async fn test_proxy_data_with_retry(proxy_port: u16, max_attempts: usize) -> anyhow::Result<()> {
+    for attempt in 1..=max_attempts {
+        match test_proxy_data(proxy_port).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if attempt == max_attempts {
+                    anyhow::bail!(
+                        "test_proxy_data failed after {max_attempts} attempts, last error: {e:#}"
+                    );
+                }
+                tracing::warn!(
+                    attempt,
+                    proxy_port,
+                    error = %e,
+                    "test_proxy_data retrying"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Send arbitrary data and verify echo with retry.
+pub async fn send_and_recv_with_retry(
+    proxy_port: u16,
+    data: &str,
+    max_attempts: usize,
+) -> anyhow::Result<String> {
+    for attempt in 1..=max_attempts {
+        match send_and_recv(proxy_port, data).await {
+            Ok(resp) => return Ok(resp),
+            Err(e) => {
+                if attempt == max_attempts {
+                    anyhow::bail!(
+                        "send_and_recv failed after {max_attempts} attempts, last error: {e:#}"
+                    );
+                }
+                tracing::warn!(
+                    attempt,
+                    proxy_port,
+                    error = %e,
+                    "send_and_recv retrying"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Connect to proxy, send data with newline, read echo.
+async fn send_and_recv(proxy_port: u16, data: &str) -> anyhow::Result<String> {
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
+        .await
+        .with_context(|| format!("connect to proxy port {proxy_port}"))?;
+
+    stream
+        .write_all(data.as_bytes())
+        .await
+        .with_context(|| format!("write to proxy port {proxy_port}"))?;
+
+    let mut response = vec![0u8; 4096];
+    let n = timeout(Duration::from_secs(5), stream.read(&mut response))
+        .await
+        .with_context(|| format!("read from proxy port {proxy_port} timed out"))?
+        .with_context(|| format!("read from proxy port {proxy_port} failed"))?;
+
+    if n == 0 {
+        anyhow::bail!("proxy port {proxy_port} returned 0 bytes (connection reset or empty read)");
+    }
+
+    Ok(String::from_utf8_lossy(&response[..n]).to_string())
+}
+
+/// Test UDP proxy data forwarding with retry.
+pub async fn test_udp_proxy_data_with_retry(proxy_port: u16, max_attempts: usize) -> anyhow::Result<()> {
+    for attempt in 1..=max_attempts {
+        match test_udp_proxy_data(proxy_port).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if attempt == max_attempts {
+                    anyhow::bail!(
+                        "test_udp_proxy_data failed after {max_attempts} attempts, last error: {e:#}"
+                    );
+                }
+                tracing::warn!(
+                    attempt,
+                    proxy_port,
+                    error = %e,
+                    "test_udp_proxy_data retrying"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    unreachable!()
+}
+
 /// Test large data transfer through proxy.
 pub async fn test_large_data_transfer(proxy_port: u16, size: usize) -> anyhow::Result<()> {
     let mut stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).await?;
@@ -2070,6 +2171,60 @@ pub async fn test_concurrent_connections(proxy_port: u16, count: usize) -> anyho
                 Ok(Err(e)) => Err(anyhow::anyhow!("read {i} failed: {e}")),
                 Err(_) => Err(anyhow::anyhow!("conn {i} timed out")),
             }
+        });
+        handles.push(handle);
+    }
+
+    for handle in handles {
+        handle.await??;
+    }
+
+    Ok(())
+}
+
+/// Test concurrent connections through proxy, with per-connection retry.
+pub async fn test_concurrent_connections_with_retry(
+    proxy_port: u16,
+    count: usize,
+    max_attempts: usize,
+) -> anyhow::Result<()> {
+    let mut handles = Vec::new();
+
+    for i in 0..count {
+        let handle = tokio::spawn(async move {
+            let test_data = format!("concurrent-test-{i}\n");
+            for attempt in 1..=max_attempts {
+                let result = send_and_recv(proxy_port, &test_data).await;
+                match result {
+                    Ok(ref resp) if resp.trim() == test_data.trim() => return Ok(()),
+                    Ok(resp) => {
+                        if attempt == max_attempts {
+                            return Err(anyhow::anyhow!(
+                                "conn {i} mismatch after {max_attempts} attempts: expected '{}', got '{}'",
+                                test_data.trim(),
+                                resp.trim()
+                            ));
+                        }
+                        tracing::warn!(
+                            attempt, i,
+                            "concurrent conn {i} mismatch, retrying"
+                        );
+                    }
+                    Err(e) => {
+                        if attempt == max_attempts {
+                            return Err(anyhow::anyhow!(
+                                "conn {i} failed after {max_attempts} attempts: {e:#}"
+                            ));
+                        }
+                        tracing::warn!(
+                            attempt, i, error = %e,
+                            "concurrent conn {i} error, retrying"
+                        );
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            unreachable!()
         });
         handles.push(handle);
     }

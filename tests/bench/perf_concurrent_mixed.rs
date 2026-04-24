@@ -143,7 +143,7 @@ async fn bench_perf_concurrent_go_server_rust_client_500() -> anyhow::Result<()>
     bench_init("perf_concurrent_go_server_rust_client_500");
 
     let (result, mut server, mut client) =
-        run_concurrent_test_go_server_rust_client(&PORTS_PERF_CONCURRENT_GO_SRV_RUST_CLI_500, 500, Some(200)).await?;
+        run_concurrent_test_go_server_rust_client(&PORTS_PERF_CONCURRENT_GO_SRV_RUST_CLI_500, 500, Some(1)).await?;
 
     print_conn_result("Go server + Rust client 500 concurrent", &result);
     print_json_conn("perf_concurrent_go_server_rust_client_500", "go_server_rust_client", &result);

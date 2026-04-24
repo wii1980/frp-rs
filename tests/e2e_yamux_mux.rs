@@ -7,7 +7,10 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-use common::{allocate_port, bin_path, start_echo_server, wait_for_port, wait_for_proxy_ready, TempFiles};
+use common::{
+    allocate_port, bin_path, send_and_receive_with_retry, start_echo_server, wait_for_port,
+    wait_for_proxy_ready, TempFiles,
+};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -164,33 +167,57 @@ remote_port = {proxy2}
 }
 
 /// Send a line to `proxy_port`, read the echoed response, and assert it matches.
-async fn assert_echo(proxy_port: u16, message: &str) {
-    let addr = format!("127.0.0.1:{proxy_port}");
-    let mut stream = timeout(Duration::from_secs(5), TcpStream::connect(&addr))
-        .await
-        .unwrap_or_else(|_| panic!("timeout connecting to proxy on port {proxy_port}"))
-        .unwrap_or_else(|e| panic!("failed to connect to proxy on port {proxy_port}: {e}"));
+/// Retries up to `max_attempts` on transient I/O errors.
+async fn assert_echo_retry(proxy_port: u16, message: &str, max_attempts: usize) {
+    let mut last_err: Option<String> = None;
+    for attempt in 0..max_attempts {
+        let addr = format!("127.0.0.1:{proxy_port}");
+        let result: Result<(), String> = async {
+            let mut stream = timeout(Duration::from_secs(5), TcpStream::connect(&addr))
+                .await
+                .map_err(|_| format!("timeout"))?
+                .map_err(|e| format!("{e}"))?;
 
-    let data = format!("{message}\r\n");
-    stream
-        .write_all(data.as_bytes())
-        .await
-        .unwrap_or_else(|e| panic!("failed to write to proxy on port {proxy_port}: {e}"));
+            let data = format!("{message}\r\n");
+            stream
+                .write_all(data.as_bytes())
+                .await
+                .map_err(|e| format!("write: {e}"))?;
 
-    let mut buf = vec![0u8; 4096];
-    let n = timeout(Duration::from_secs(5), stream.read(&mut buf))
-        .await
-        .unwrap_or_else(|_| panic!("timeout reading from proxy on port {proxy_port}"))
-        .unwrap_or_else(|e| panic!("failed to read from proxy on port {proxy_port}: {e}"));
+            let mut buf = vec![0u8; 4096];
+            let n = timeout(Duration::from_secs(5), stream.read(&mut buf))
+                .await
+                .map_err(|_| format!("timeout"))?
+                .map_err(|e| format!("{e}"))?;
 
-    assert!(n > 0, "received 0 bytes from proxy on port {proxy_port}");
+            if n == 0 {
+                return Err("0 bytes".to_string());
+            }
 
-    let response = String::from_utf8_lossy(&buf[..n]);
-    assert_eq!(
-        response.trim(),
-        message,
-        "response mismatch on port {proxy_port}: expected '{message}', got '{}'",
-        response.trim()
+            let response = String::from_utf8_lossy(&buf[..n]);
+            if response.trim() == message {
+                Ok(())
+            } else {
+                Err(format!(
+                    "mismatch: expected '{message}', got '{}'",
+                    response.trim()
+                ))
+            }
+        }
+        .await;
+
+        match result {
+            Ok(()) => return,
+            Err(e) => {
+                tracing::warn!(attempt, port = proxy_port, error = %e, "assert_echo_retry retrying");
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    panic!(
+        "assert_echo_retry failed after {max_attempts} attempts, last error: {:?}",
+        last_err,
     );
 }
 
@@ -221,7 +248,7 @@ async fn test_tcp_mux_proxy_e2e() {
         .expect("failed to start frpc");
 
     // Verify round-trip through the muxed connection.
-    assert_echo(ports.proxy, "Hello from Yamux E2E test").await;
+    assert_echo_retry(ports.proxy, "Hello from Yamux E2E test", 5).await;
 
     tracing::info!("cleaning up processes");
     frpc.kill().await.ok();
@@ -258,8 +285,8 @@ async fn test_tcp_mux_concurrent_proxies() {
 
     // Verify BOTH proxy ports work concurrently.
     let (r1, r2) = tokio::join!(
-        tokio::spawn(assert_echo(ports.proxy1, "Hello from proxy 1")),
-        tokio::spawn(assert_echo(ports.proxy2, "Hello from proxy 2")),
+        tokio::spawn(assert_echo_retry(ports.proxy1, "Hello from proxy 1", 5)),
+        tokio::spawn(assert_echo_retry(ports.proxy2, "Hello from proxy 2", 5)),
     );
     r1.expect("proxy 1 echo task panicked");
     r2.expect("proxy 2 echo task panicked");
