@@ -43,7 +43,7 @@ async fn bench_perf_latency_rust_100() -> anyhow::Result<()> {
 
     let mut server = start_rust_server(&ports, false).await?;
     let _echo = start_throughput_echo_server(ports.echo_port).await?;
-    let mut client = start_rust_client(&ports, "perf-latency", false).await?;
+    let mut client = start_rust_client(&ports, "perf-latency", false, None).await?;
     wait_for_proxy_ready(ports.proxy_port, 10).await;
 
     let result = measure_connection_latency(ports.proxy_port, LATENCY_SAMPLES).await?;

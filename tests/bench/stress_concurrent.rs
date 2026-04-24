@@ -12,7 +12,7 @@ async fn run_conn_scaling_test(
 ) -> anyhow::Result<ConnectionResult> {
     let mut server = start_rust_server(ports, false).await?;
     let _echo = start_throughput_echo_server(ports.echo_port).await?;
-    let mut client = start_rust_client(ports, "bench-conn", false).await?;
+    let mut client = start_rust_client(ports, "bench-conn", false, None).await?;
     wait_for_proxy_ready(ports.proxy_port, timeout_secs).await;
 
     let mut latencies = Vec::with_capacity(total_conns);
@@ -127,7 +127,7 @@ async fn bench_stress_conn_establishment_rate() -> anyhow::Result<()> {
     let ports = &PORTS_STRESS_CONN_ESTABLISH;
     let mut server = start_rust_server(ports, false).await?;
     let _echo = start_throughput_echo_server(ports.echo_port).await?;
-    let mut client = start_rust_client(ports, "bench-conn-est", false).await?;
+    let mut client = start_rust_client(ports, "bench-conn-est", false, None).await?;
     wait_for_proxy_ready(ports.proxy_port, 15).await;
 
     let total = 100usize;

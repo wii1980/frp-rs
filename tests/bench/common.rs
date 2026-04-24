@@ -727,14 +727,18 @@ pub fn generate_rust_client_config_tcp(
     ports: &BenchPorts,
     proxy_name: &str,
     tcp_mux: bool,
+    pool_count: Option<u32>,
 ) -> String {
+    let pool_line = pool_count
+        .map(|n| format!("\ntransport.pool_count = {n}"))
+        .unwrap_or_default();
     format!(
         r#"
 server_addr = "127.0.0.1"
 server_port = {server_port}
 transport.tcp_mux = {tcp_mux}
 transport.tls.enable = false
-log.level = "warn"
+log.level = "warn"{pool_line}
 
 [[proxies]]
 name = "{proxy_name}"
@@ -1123,8 +1127,8 @@ pub async fn start_rust_server_tls(ports: &BenchPorts) -> anyhow::Result<Child> 
     Ok(child)
 }
 
-pub async fn start_rust_client(ports: &BenchPorts, proxy_name: &str, tcp_mux: bool) -> anyhow::Result<Child> {
-    let config = generate_rust_client_config_tcp(ports, proxy_name, tcp_mux);
+pub async fn start_rust_client(ports: &BenchPorts, proxy_name: &str, tcp_mux: bool, pool_count: Option<u32>) -> anyhow::Result<Child> {
+    let config = generate_rust_client_config_tcp(ports, proxy_name, tcp_mux, pool_count);
     let tag = config_tag(ports);
     let child = spawn_frp(
         rust_bin_path("frpc"),

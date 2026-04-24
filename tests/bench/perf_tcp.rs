@@ -8,7 +8,7 @@ async fn bench_perf_tcp_throughput_rust_10mb() -> anyhow::Result<()> {
 
     let mut server = start_rust_server(&ports, false).await?;
     let _echo = start_throughput_echo_server(ports.echo_port).await?;
-    let mut client = start_rust_client(&ports, "perf-tcp", false).await?;
+    let mut client = start_rust_client(&ports, "perf-tcp", false, None).await?;
     wait_for_proxy_ready(ports.proxy_port, 10).await;
 
     let result = measure_tcp_throughput(ports.proxy_port, 10 * 1024 * 1024, 65536).await?;
@@ -59,7 +59,7 @@ async fn bench_perf_tcp_throughput_rust_100mb() -> anyhow::Result<()> {
 
     let mut server = start_rust_server(&ports, false).await?;
     let _echo = start_throughput_echo_server(ports.echo_port).await?;
-    let mut client = start_rust_client(&ports, "perf-tcp", false).await?;
+    let mut client = start_rust_client(&ports, "perf-tcp", false, None).await?;
     wait_for_proxy_ready(ports.proxy_port, 10).await;
 
     let result = measure_tcp_throughput(ports.proxy_port, 100 * 1024 * 1024, 65536).await?;

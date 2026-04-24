@@ -75,13 +75,14 @@ async fn run_concurrent_probe(proxy_port: u16, n: usize) -> ConnectionResult {
 async fn run_concurrent_test_rust(
     ports: &'static BenchPorts,
     n: usize,
+    pool_count: Option<u32>,
 ) -> anyhow::Result<(ConnectionResult, Child, Child)> {
     wait_for_port_free(ports.frps_port).await;
     wait_for_port_free(ports.proxy_port).await;
     wait_for_port_free(ports.echo_port).await;
     let server = start_rust_server(ports, false).await?;
     let _echo = start_throughput_echo_server(ports.echo_port).await?;
-    let client = start_rust_client(ports, "perf-concurrent", false).await?;
+    let client = start_rust_client(ports, "perf-concurrent", false, pool_count).await?;
     wait_for_proxy_ready(ports.proxy_port, 15).await;
 
     let result = run_concurrent_probe(ports.proxy_port, n).await;
@@ -110,7 +111,7 @@ async fn bench_perf_concurrent_rust_100() -> anyhow::Result<()> {
     bench_init("perf_concurrent_rust_100");
 
     let (result, mut server, mut client) =
-        run_concurrent_test_rust(&PORTS_PERF_CONCURRENT_RUST_100, 100).await?;
+        run_concurrent_test_rust(&PORTS_PERF_CONCURRENT_RUST_100, 100, None).await?;
 
     print_conn_result("Rust 100 concurrent", &result);
     print_json_conn("perf_concurrent_rust_100", "rust", &result);
@@ -151,7 +152,7 @@ async fn bench_perf_concurrent_rust_500() -> anyhow::Result<()> {
     bench_init("perf_concurrent_rust_500");
 
     let (result, mut server, mut client) =
-        run_concurrent_test_rust(&PORTS_PERF_CONCURRENT_RUST_500, 500).await?;
+        run_concurrent_test_rust(&PORTS_PERF_CONCURRENT_RUST_500, 500, Some(200)).await?;
 
     print_conn_result("Rust 500 concurrent", &result);
     print_json_conn("perf_concurrent_rust_500", "rust", &result);
@@ -192,7 +193,7 @@ async fn bench_perf_concurrent_rust_1000() -> anyhow::Result<()> {
     bench_init("perf_concurrent_rust_1000");
 
     let (result, mut server, mut client) =
-        run_concurrent_test_rust(&PORTS_PERF_CONCURRENT_RUST_1000, 1000).await?;
+        run_concurrent_test_rust(&PORTS_PERF_CONCURRENT_RUST_1000, 1000, None).await?;
 
     print_conn_result("Rust 1000 concurrent", &result);
     print_json_conn("perf_concurrent_rust_1000", "rust", &result);

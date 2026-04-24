@@ -14,7 +14,7 @@ async fn run_sustained_test(
 ) -> anyhow::Result<ThroughputResult> {
     let mut server = start_rust_server(ports, false).await?;
     let _echo = start_throughput_echo_server(ports.echo_port).await?;
-    let mut client = start_rust_client(ports, "bench-sustained", false).await?;
+    let mut client = start_rust_client(ports, "bench-sustained", false, None).await?;
     wait_for_proxy_ready(ports.proxy_port, 15).await;
 
     let running = Arc::new(AtomicBool::new(true));
@@ -123,7 +123,7 @@ async fn bench_stress_reconnection() -> anyhow::Result<()> {
     let ports = &PORTS_STRESS_RECONNECTION;
     let mut server = start_rust_server(ports, false).await?;
     let _echo = start_throughput_echo_server(ports.echo_port).await?;
-    let mut client = start_rust_client(ports, "bench-reconnect", false).await?;
+    let mut client = start_rust_client(ports, "bench-reconnect", false, None).await?;
     wait_for_proxy_ready(ports.proxy_port, 15).await;
 
     eprintln!("  Phase 1: verify initial connectivity");
@@ -143,7 +143,7 @@ async fn bench_stress_reconnection() -> anyhow::Result<()> {
     tokio::time::sleep(Duration::from_secs(3)).await;
 
     eprintln!("  Phase 3: restart frpc with same config");
-    let mut client2 = start_rust_client(ports, "bench-reconnect", false).await?;
+    let mut client2 = start_rust_client(ports, "bench-reconnect", false, None).await?;
 
     match tokio::time::timeout(
         Duration::from_secs(30),
@@ -229,7 +229,7 @@ async fn run_yamux_scaling_test(
 ) -> anyhow::Result<ConnectionResult> {
     let mut server = start_rust_server(ports, true).await?;
     let _echo = start_throughput_echo_server(ports.echo_port).await?;
-    let mut client = start_rust_client(ports, "bench-yamux", true).await?;
+    let mut client = start_rust_client(ports, "bench-yamux", true, None).await?;
     wait_for_proxy_ready(ports.proxy_port, timeout_secs).await;
 
     let mut latencies = Vec::with_capacity(total_conns);

@@ -21,7 +21,7 @@ async fn bench_perf_yamux_throughput_rust() -> anyhow::Result<()> {
 
     let mut server = start_rust_server(&ports, true).await?;
     let _echo = start_throughput_echo_server(ports.echo_port).await?;
-    let mut client = start_rust_client(&ports, "perf-yamux", true).await?;
+    let mut client = start_rust_client(&ports, "perf-yamux", true, None).await?;
     wait_for_proxy_ready(ports.proxy_port, 15).await;
 
     let result = measure_tcp_throughput(ports.proxy_port, THROUGHPUT_SIZE_RUST, 65536).await?;
@@ -133,7 +133,7 @@ async fn run_yamux_concurrent_rust(
 ) -> anyhow::Result<(ConnectionResult, Child, Child)> {
     let server = start_rust_server(ports, true).await?;
     let _echo = start_throughput_echo_server(ports.echo_port).await?;
-    let client = start_rust_client(ports, "perf-yamux", true).await?;
+    let client = start_rust_client(ports, "perf-yamux", true, None).await?;
     wait_for_proxy_ready(ports.proxy_port, 15).await;
 
     let result = run_yamux_concurrent_probe(ports.proxy_port, n).await;

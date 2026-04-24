@@ -26,6 +26,8 @@ hyper = { version = "1", features = ["server"] }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 hyper-util = { version = "0.1", features = ["server", "tokio"] }
+crossbeam = { workspace = true }
+socket2 = { version = "0.6", features = ["all"] }
 
 [lints]
 workspace = true

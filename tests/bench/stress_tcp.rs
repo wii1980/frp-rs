@@ -74,7 +74,7 @@ async fn bench_stress_tcp_throughput_1mb() -> anyhow::Result<()> {
     let ports = PORTS_STRESS_TCP_1MB;
     let mut frps = start_rust_server(&ports, false).await?;
     let echo = start_throughput_echo_server(ports.echo_port).await?;
-    let mut frpc = start_rust_client(&ports, "bench-tcp", false).await?;
+    let mut frpc = start_rust_client(&ports, "bench-tcp", false, None).await?;
     wait_for_proxy_ready(ports.proxy_port, 10).await;
 
     let result = measure_tcp_throughput(ports.proxy_port, 1024 * 1024, 65536).await?;
@@ -99,7 +99,7 @@ async fn bench_stress_tcp_throughput_10mb() -> anyhow::Result<()> {
     let ports = PORTS_STRESS_TCP_10MB;
     let mut frps = start_rust_server(&ports, false).await?;
     let echo = start_throughput_echo_server(ports.echo_port).await?;
-    let mut frpc = start_rust_client(&ports, "bench-tcp", false).await?;
+    let mut frpc = start_rust_client(&ports, "bench-tcp", false, None).await?;
     wait_for_proxy_ready(ports.proxy_port, 10).await;
 
     let result = measure_tcp_throughput(ports.proxy_port, 10 * 1024 * 1024, 65536).await?;
@@ -124,7 +124,7 @@ async fn bench_stress_tcp_throughput_100mb() -> anyhow::Result<()> {
     let ports = PORTS_STRESS_TCP_100MB;
     let mut frps = start_rust_server(&ports, false).await?;
     let echo = start_throughput_echo_server(ports.echo_port).await?;
-    let mut frpc = start_rust_client(&ports, "bench-tcp", false).await?;
+    let mut frpc = start_rust_client(&ports, "bench-tcp", false, None).await?;
     wait_for_proxy_ready(ports.proxy_port, 10).await;
 
     let result = measure_tcp_throughput(ports.proxy_port, 100 * 1024 * 1024, 65536).await?;
@@ -149,7 +149,7 @@ async fn bench_stress_tcp_multiconn_100() -> anyhow::Result<()> {
     let ports = PORTS_STRESS_TCP_MULTICONN_100;
     let mut frps = start_rust_server(&ports, false).await?;
     let echo = start_throughput_echo_server(ports.echo_port).await?;
-    let mut frpc = start_rust_client(&ports, "bench-tcp", false).await?;
+    let mut frpc = start_rust_client(&ports, "bench-tcp", false, None).await?;
     wait_for_proxy_ready(ports.proxy_port, 10).await;
 
     let (agg_result, successes, failures) =
@@ -199,7 +199,7 @@ async fn bench_stress_tcp_multiconn_500() -> anyhow::Result<()> {
     let ports = PORTS_STRESS_TCP_MULTICONN_500;
     let mut frps = start_rust_server(&ports, false).await?;
     let echo = start_throughput_echo_server(ports.echo_port).await?;
-    let mut frpc = start_rust_client(&ports, "bench-tcp", false).await?;
+    let mut frpc = start_rust_client(&ports, "bench-tcp", false, None).await?;
     wait_for_proxy_ready(ports.proxy_port, 15).await;
 
     // Use 250 conns × 4 KB — 500 simultaneous proxy tunnels through a

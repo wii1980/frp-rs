@@ -91,6 +91,9 @@ glob = "0.3"
 # 异步trait
 async-trait = "0.1"
 
+# 无锁数据结构
+crossbeam = "0.8"
+
 # 内部 crate
 frp-common = { path = "crates/frp-common" }
 frp-server = { path = "crates/frp-server" }
@@ -103,3 +106,30 @@ tower-http = { version = "0.6", features = ["cors"] }
 
 # HTTP Client
 reqwest = { version = "0.12", features = ["json"] }
+
+# 性能优化配置
+[profile.release]
+# 链接时优化（fat提供最深层跨crate内联优化，5-10%提速）
+lto = "fat"
+# 减少代码生成单元以提高优化效果
+codegen-units = 1
+# 最高优化级别
+opt-level = 3
+# 生产环境完全去除符号信息以减小二进制大小
+strip = true
+# 使用abort减少panic处理开销
+panic = "abort"
+# 增量编译关闭以获得更好的优化
+incremental = false
+
+[profile.bench]
+# 基准测试使用与release相同的优化
+inherits = "release"
+# 但保持调试信息以便分析
+strip = false
+
+[profile.dev]
+# 开发模式优化，平衡编译速度和运行时性能
+opt-level = 1
+# 开发模式启用增量编译
+incremental = true
