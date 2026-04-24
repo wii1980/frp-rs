@@ -42,6 +42,7 @@ class TestConfig:
     nocapture: bool = False
     show_output: bool = False
     e2e: bool = False
+    skip_bench: bool = True
 
 
 class TestRunner:
@@ -75,6 +76,8 @@ class TestRunner:
 
         if self.config.e2e:
             args.append("--ignored")
+            if self.config.skip_bench:
+                args.extend(["--skip", "bench_"])
 
         return args
 
@@ -151,6 +154,11 @@ Examples:
         help="Run E2E tests (includes ignored tests)"
     )
     parser.add_argument(
+        "--with-bench",
+        action="store_true",
+        help="Include bench tests (skipped by default with --e2e)"
+    )
+    parser.add_argument(
         "--release", "-r",
         action="store_true",
         help="Build with release mode"
@@ -203,6 +211,7 @@ Examples:
         nocapture=args.nocapture,
         show_output=args.show_output,
         e2e=args.e2e,
+        skip_bench=not args.with_bench,
     )
 
     runner = TestRunner(config)

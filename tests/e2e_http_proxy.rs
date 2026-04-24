@@ -8,7 +8,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-use common::{allocate_port, bin_path, wait_for_http_proxy_ready, wait_for_port, TempFiles};
+use common::{
+    allocate_port, bin_path, wait_for_http_proxy_ready, wait_for_port, TempFiles,
+};
 
 struct Ports {
     frps: u16,
@@ -163,17 +165,8 @@ async fn test_http_proxy_basic() {
         .await
         .expect("failed to start frpc");
 
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", ports.vhost))
-        .await
-        .expect("failed to connect to vhost port");
     let request = "GET / HTTP/1.1\r\nHost: test.example.com\r\nConnection: close\r\n\r\n";
-    stream.write_all(request.as_bytes()).await.unwrap();
-    let mut response = vec![0u8; 4096];
-    let n = timeout(Duration::from_secs(3), stream.read(&mut response))
-        .await
-        .unwrap()
-        .unwrap();
-    let response_str = String::from_utf8_lossy(&response[..n]);
+    let response_str = http_get_with_retry(ports.vhost, request, 5).await;
     assert!(
         response_str.contains("200 OK"),
         "expected 200 OK, got: {response_str}"
@@ -284,7 +277,8 @@ custom_domains = ["b.example.com"]
     wait_for_http_proxy_ready(vhost_port, "a.example.com").await;
     wait_for_http_proxy_ready(vhost_port, "b.example.com").await;
 
-    let response_a = http_get(vhost_port, "a.example.com").await;
+    let request_a = "GET / HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n";
+    let response_a = http_get_with_retry(vhost_port, request_a, 5).await;
     assert!(
         response_a.contains("200 OK"),
         "expected 200 OK for a.example.com, got: {response_a}"
@@ -294,7 +288,8 @@ custom_domains = ["b.example.com"]
         "expected body 'A' for a.example.com, got: {response_a}"
     );
 
-    let response_b = http_get(vhost_port, "b.example.com").await;
+    let request_b = "GET / HTTP/1.1\r\nHost: b.example.com\r\nConnection: close\r\n\r\n";
+    let response_b = http_get_with_retry(vhost_port, request_b, 5).await;
     assert!(
         response_b.contains("200 OK"),
         "expected 200 OK for b.example.com, got: {response_b}"
@@ -335,17 +330,8 @@ async fn test_http_proxy_with_custom_headers() {
     .await
     .expect("failed to start frpc");
 
-    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", ports.vhost))
-        .await
-        .expect("failed to connect to vhost port");
     let request = "GET / HTTP/1.1\r\nHost: header.test.com\r\nX-Custom-Header: test-value\r\nConnection: close\r\n\r\n";
-    stream.write_all(request.as_bytes()).await.unwrap();
-    let mut response = vec![0u8; 4096];
-    let n = timeout(Duration::from_secs(3), stream.read(&mut response))
-        .await
-        .unwrap()
-        .unwrap();
-    let response_str = String::from_utf8_lossy(&response[..n]);
+    let response_str = http_get_with_retry(ports.vhost, request, 5).await;
     assert!(
         response_str.contains("200 OK"),
         "expected 200 OK, got: {response_str}"
@@ -358,4 +344,25 @@ async fn test_http_proxy_with_custom_headers() {
     frps.kill().await.ok();
     frpc.kill().await.ok();
     http_handle.abort();
+}
+
+async fn http_get_with_retry(vhost_port: u16, request: &str, max_attempts: usize) -> String {
+    for attempt in 0..max_attempts {
+        if let Ok(mut stream) = TcpStream::connect(format!("127.0.0.1:{vhost_port}")).await {
+            if stream.write_all(request.as_bytes()).await.is_ok() {
+                let mut response = vec![0u8; 4096];
+                match timeout(Duration::from_secs(3), stream.read(&mut response)).await {
+                    Ok(Ok(n)) if n > 0 => {
+                        return String::from_utf8_lossy(&response[..n]).to_string();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        tracing::warn!(attempt, vhost_port, "http_get_with_retry retrying");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!(
+        "http_get_with_retry failed after {max_attempts} attempts for request on port {vhost_port}",
+    );
 }

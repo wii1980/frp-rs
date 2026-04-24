@@ -5,9 +5,17 @@ use tokio_yamux::{Config, Session, StreamHandle};
 
 pub type YamuxStream = StreamHandle;
 
+/// Default maximum stream window size — 16 MB for higher throughput.
+/// Larger windows allow more in-flight data per yamux stream, reducing
+/// flow-control stalls during bulk transfers.
+pub const DEFAULT_MAX_STREAM_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
+
 #[must_use]
 pub fn new_config() -> Config {
-    Config::default()
+    Config {
+        max_stream_window_size: DEFAULT_MAX_STREAM_WINDOW_SIZE,
+        ..Config::default()
+    }
 }
 
 pub struct YamuxSession<T> {
@@ -31,7 +39,7 @@ pub fn new_client_session<T: AsyncRead + AsyncWrite + Unpin>(
     stream: T,
     config: Option<Config>,
 ) -> YamuxSession<T> {
-    let config = config.unwrap_or_default();
+    let config = config.unwrap_or_else(new_config);
     let session = Session::new_client(stream, config);
     let control = session.control();
     YamuxSession { control, session }
@@ -42,7 +50,7 @@ pub fn new_server_session<T: AsyncRead + AsyncWrite + Unpin>(
     stream: T,
     config: Option<Config>,
 ) -> YamuxSession<T> {
-    let config = config.unwrap_or_default();
+    let config = config.unwrap_or_else(new_config);
     let session = Session::new_server(stream, config);
     let control = session.control();
     YamuxSession { control, session }

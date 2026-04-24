@@ -25,10 +25,16 @@ pub fn new_server_tls_config(
         Arc::new(rustls::server::NoClientAuth)
     };
 
-    rustls::ServerConfig::builder()
+    let mut config = rustls::ServerConfig::builder()
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(certs, key)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    config.session_storage = rustls::server::ServerSessionMemoryCache::new(512);
+    config.ticketer = rustls::crypto::ring::Ticketer::new()
+        .map_err(|e| format!("ticketer: {e}"))?;
+
+    Ok(config)
 }
 
 /// Generate a client TLS config from cert/key/CA files.
@@ -50,18 +56,23 @@ pub fn new_client_tls_config(
         if let (Some(cp), Some(kp)) = (cert_path, key_path) {
             let certs = load_certs(Some(cp))?;
             let key = load_key(Some(kp))?;
-            builder
-                .with_client_auth_cert(certs, key)
-                .map_err(|e| e.to_string())
-        } else {
-            Ok(builder.with_no_client_auth())
+        let mut config = builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| e.to_string())?;
+        config.resumption = rustls::client::Resumption::default();
+        Ok(config)
+    } else {
+        let mut config = builder.with_no_client_auth();
+        config.resumption = rustls::client::Resumption::default();
+        Ok(config)
         }
     } else {
         // No CA specified — mirror Go frp behavior: InsecureSkipVerify = true.
-        let config = rustls::ClientConfig::builder()
+        let mut config = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
             .with_no_client_auth();
+        config.resumption = rustls::client::Resumption::default();
         Ok(config)
     }
 }
@@ -116,14 +127,63 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 
 /// Generate a random self-signed TLS certificate (DER-encoded cert + key).
 ///
+/// Matches Go frp's `newRandomTLSKeyPair()` behavior:
+/// RSA 2048-bit key, 128-bit random serial, NotBefore=now-1h, NotAfter=now+10y,
+/// no Subject, SANs, `KeyUsage`, or `ExtKeyUsage` (bare-bones self-signed).
+///
 /// # Errors
 /// Returns error string if certificate generation fails.
 pub fn new_random_self_signed_cert() -> Result<(Vec<u8>, Vec<u8>), String> {
-    let certified_key =
-        rcgen::generate_simple_self_signed(vec!["localhost".into()]).map_err(|e| e.to_string())?;
-    let cert_der = certified_key.cert.der().to_vec();
-    let key_der = certified_key.key_pair.serialize_der();
+    use std::time::{Duration, SystemTime};
+
+    // Generate RSA 2048-bit key (matches Go's rsa.GenerateKey(rand.Reader, 2048))
+    let rsa_key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
+        .map_err(|e| format!("RSA key gen: {e}"))?;
+
+    // Wrap in rcgen KeyPair via PKCS#8 DER (rcgen/ring requires PKCS#8 format)
+    let pkcs8_der = rsa::pkcs8::EncodePrivateKey::to_pkcs8_der(&rsa_key)
+        .map_err(|e| format!("PKCS#8 encode: {e}"))?;
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8_der.as_bytes().to_vec());
+    let key_pair = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(
+        &key,
+        &rcgen::PKCS_RSA_SHA256,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut params = rcgen::CertificateParams::new(vec![]).map_err(|e| e.to_string())?;
+    params.serial_number = Some(rcgen::SerialNumber::from_slice(
+        &generate_serial_number_128bit()?,
+    ));
+
+    let now = SystemTime::now();
+    params.not_before = now
+        .checked_sub(Duration::from_secs(3600))
+        .unwrap_or(now)
+        .into();
+    params.not_after = now
+        .checked_add(Duration::from_secs(365 * 24 * 3600 * 10))
+        .unwrap_or(now)
+        .into();
+
+    params.key_usages.clear();
+    params.extended_key_usages.clear();
+    params.name_constraints = None;
+
+    let cert = params.self_signed(&key_pair).map_err(|e| e.to_string())?;
+    let cert_der = cert.der().to_vec();
+    let key_der = key_pair.serialize_der();
     Ok((cert_der, key_der))
+}
+
+/// Generate a cryptographically random 128-bit serial number, matching Go's
+/// `rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))`.
+fn generate_serial_number_128bit() -> Result<[u8; 16], String> {
+    use rand::TryRngCore;
+    let mut buf = [0u8; 16];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut buf)
+        .map_err(|e| format!("serial number generation: {e}"))?;
+    Ok(buf)
 }
 
 fn load_certs(

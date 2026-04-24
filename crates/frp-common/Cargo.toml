@@ -88,6 +88,14 @@ path = "../../tests/e2e_quic_transport.rs"
 name = "e2e_websocket_proxy"
 path = "../../tests/e2e_websocket_proxy.rs"
 
+[[test]]
+name = "e2e_encryption_compression"
+path = "../../tests/e2e_encryption_compression.rs"
+
+[[test]]
+name = "bench"
+path = "../../tests/bench.rs"
+
 [dependencies]
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -126,6 +134,7 @@ tokio-yamux = { workspace = true }
 futures-util = { workspace = true }
 rand = "0.9"
 base64 = "0.22"
+rsa = "0.9"
 
 [lints]
 workspace = true

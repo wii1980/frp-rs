@@ -75,7 +75,13 @@ impl Service {
                             .with_no_client_auth()
                             .with_single_cert(vec![cert], key)
                         {
-                            Ok(server_config) => {
+                            Ok(mut server_config) => {
+                                // Enable TLS session resumption
+                                server_config.session_storage = rustls::server::ServerSessionMemoryCache::new(512);
+                                // Set ticketer if available (session resumption for TLS 1.2)
+                                if let Ok(ticketer) = rustls::crypto::ring::Ticketer::new() {
+                                    server_config.ticketer = ticketer;
+                                }
                                 Some(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(server_config))))
                             }
                             Err(e) => {
@@ -148,6 +154,7 @@ impl Service {
                 result = listener.accept() => {
                     match result {
                         Ok((stream, peer_addr)) => {
+                            let _ = stream.set_nodelay(true);
                             tracing::info!(peer = %peer_addr, "new connection");
 
                             let cm = self.control_manager.clone();

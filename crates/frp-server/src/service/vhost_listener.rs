@@ -21,6 +21,7 @@ pub(super) async fn run_vhost_http_listener(
     loop {
         match listener.accept().await {
             Ok((conn, peer_addr)) => {
+                let _ = conn.set_nodelay(true);
                 tracing::debug!(peer = %peer_addr, "vhost http connection");
 
                 let routes = http_routes.clone();
@@ -68,20 +69,15 @@ where
         anyhow::anyhow!("control not found for run_id {run_id}")
     })?;
 
-    let (work_conn_rx, request_result) = {
-        let ctrl = control.read().await;
-        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
+    let (pool, request_result) = {
+        (control.pool().clone(), control.request_work_conn())
     };
     request_result.map_err(|e| anyhow::anyhow!("failed to request work conn: {e}"))?;
 
-    let mut work_conn = {
-        let mut rx = work_conn_rx.lock().await;
-        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
-            Ok(Some(conn)) => conn,
-            Ok(None) => anyhow::bail!("work conn channel closed"),
-            Err(_) => anyhow::bail!("timed out waiting for work conn"),
-        }
-    };
+    let mut work_conn = pool
+        .take(Duration::from_secs(10))
+        .await
+        .ok_or_else(|| anyhow::anyhow!("timed out waiting for work conn"))?;
 
     let start = msg::StartWorkConn {
         proxy_name: Some(proxy_name.clone()),
@@ -129,6 +125,7 @@ pub(super) async fn run_vhost_https_listener(
     loop {
         match listener.accept().await {
             Ok((conn, peer_addr)) => {
+                let _ = conn.set_nodelay(true);
                 tracing::debug!(peer = %peer_addr, "vhost HTTPS connection");
 
                 let routes = http_routes.clone();
@@ -191,20 +188,15 @@ async fn handle_vhost_https_conn(
         anyhow::anyhow!("control not found for run_id {run_id}")
     })?;
 
-    let (work_conn_rx, request_result) = {
-        let ctrl = control.read().await;
-        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
+    let (pool, request_result) = {
+        (control.pool().clone(), control.request_work_conn())
     };
     request_result.map_err(|e| anyhow::anyhow!("failed to request work conn: {e}"))?;
 
-    let mut work_conn = {
-        let mut rx = work_conn_rx.lock().await;
-        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
-            Ok(Some(conn)) => conn,
-            Ok(None) => anyhow::bail!("work conn channel closed"),
-            Err(_) => anyhow::bail!("timed out waiting for work conn"),
-        }
-    };
+    let mut work_conn = pool
+        .take(Duration::from_secs(10))
+        .await
+        .ok_or_else(|| anyhow::anyhow!("timed out waiting for work conn"))?;
 
     let start = msg::StartWorkConn {
         proxy_name: Some(proxy_name.clone()),
@@ -247,6 +239,7 @@ pub(super) async fn run_tcpmux_http_connect_listener(
     loop {
         match listener.accept().await {
             Ok((conn, peer_addr)) => {
+                let _ = conn.set_nodelay(true);
                 tracing::debug!(peer = %peer_addr, "tcpmux connection accepted");
                 let routes = http_routes.clone();
                 tokio::spawn(async move {

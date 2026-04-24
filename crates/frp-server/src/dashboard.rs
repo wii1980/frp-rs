@@ -248,12 +248,11 @@ async fn list_clients(State(state): State<AppState>) -> Json<Vec<ClientInfo>> {
     let clients = controls
         .iter()
         .map(|control| {
-            let ctrl = control.blocking_read();
             ClientInfo {
-                run_id: ctrl.run_id.clone(),
-                user: ctrl.user.clone(),
-                client_id: ctrl.client_id.clone(),
-                proxy_count: ctrl.proxy_ports.len(),
+                run_id: control.run_id.clone(),
+                user: control.user.clone(),
+                client_id: control.client_id.clone(),
+                proxy_count: control.proxy_ports.len(),
             }
         })
         .collect();
@@ -268,7 +267,6 @@ async fn get_client(
         .control_manager
         .get(&run_id)
         .ok_or(StatusCode::NOT_FOUND)?;
-    let control = control.read().await;
     Ok(Json(ClientInfo {
         run_id: control.run_id.clone(),
         user: control.user.clone(),

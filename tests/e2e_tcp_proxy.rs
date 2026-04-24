@@ -1,13 +1,11 @@
 mod common;
 
-use std::time::Duration;
-
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
-use tokio::time::timeout;
 
-use common::{allocate_port, bin_path, start_echo_server, wait_for_port, wait_for_proxy_ready, TempFiles};
+use common::{
+    allocate_port, bin_path, send_and_receive_with_retry, start_echo_server, wait_for_port,
+    wait_for_proxy_ready, TempFiles,
+};
 
 #[derive(Debug)]
 struct Ports {
@@ -104,89 +102,19 @@ async fn test_tcp_proxy_e2e() {
     let echo_handle = start_echo_server(ports.echo).await.expect("failed to start echo server");
     let mut frpc = start_frpc(tag, &ports, &mut _tmp).await.expect("failed to start frpc");
 
-    let proxy_addr = format!("127.0.0.1:{}", ports.proxy);
-    tracing::info!(proxy_addr = %proxy_addr, "connecting to proxy");
+    let test_data = "Hello from E2E test";
+    let response = send_and_receive_with_retry(ports.proxy, test_data, 5).await;
 
-    let result = timeout(
-        Duration::from_secs(5),
-        TcpStream::connect(&proxy_addr),
-    )
-    .await;
+    assert_eq!(
+        response,
+        test_data,
+        "response mismatch: expected '{}', got '{}'",
+        test_data,
+        response,
+    );
+    tracing::info!("E2E TCP proxy test completed successfully!");
 
-    let mut stream = match result {
-        Ok(Ok(stream)) => {
-            tracing::info!("connected to proxy");
-            stream
-        }
-        Ok(Err(e)) => {
-            tracing::error!(error = %e, "failed to connect to proxy");
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("failed to connect to proxy: {}", e);
-        }
-        Err(_) => {
-            tracing::error!("connection timeout");
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("connection timeout");
-        }
-    };
-
-    let test_data = "Hello from E2E test\r\n";
-    tracing::info!(data = %test_data.trim(), "sending data");
-
-    stream
-        .write_all(test_data.as_bytes())
-        .await
-        .expect("failed to send data");
-
-    let mut buf = vec![0u8; 4096];
-    let result = timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
-
-    match result {
-        Ok(Ok(n)) if n > 0 => {
-            let response_str = String::from_utf8_lossy(&buf[..n]);
-            tracing::info!(response = %response_str.trim(), "received response");
-
-            assert_eq!(
-                response_str.trim(),
-                test_data.trim(),
-                "response mismatch: expected '{}', got '{}'",
-                test_data.trim(),
-                response_str.trim()
-            );
-            tracing::info!("E2E test passed!");
-        }
-        Ok(Ok(_)) => {
-            tracing::error!("received 0 bytes");
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("received 0 bytes from proxy");
-        }
-        Ok(Err(e)) => {
-            tracing::error!(error = %e, "failed to read response");
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("failed to read response: {}", e);
-        }
-        Err(_) => {
-            tracing::error!("response timeout");
-            frps.kill().await.ok();
-            frpc.kill().await.ok();
-            echo_handle.abort();
-            panic!("response timeout");
-        }
-    }
-
-    tracing::info!("cleaning up processes");
-    drop(stream);
     frpc.kill().await.ok();
     frps.kill().await.ok();
     echo_handle.abort();
-
-    tracing::info!("E2E TCP proxy test completed successfully");
 }

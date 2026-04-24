@@ -170,24 +170,29 @@ async fn bridge_user_to_work_conn(
     use_compression: bool,
     auth_token: &str,
 ) -> anyhow::Result<()> {
+    let _bridge_start = std::time::Instant::now();
+    tracing::debug!(proxy = %proxy_name, "bridge started");
+
     let control = cm
         .get(&run_id)
         .ok_or_else(|| anyhow::anyhow!("control not found for run_id {run_id}"))?;
 
-    let (work_conn_rx, request_result) = {
-        let ctrl = control.read().await;
-        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
-    };
-    request_result.map_err(|e| anyhow::anyhow!("failed to request work conn: {e}"))?;
+    let pool = control.pool().clone();
+    if control.pool_count == 0 {
+        // Without pool_count, we must explicitly request each work connection.
+        control.request_work_conn()
+            .map_err(|e| anyhow::anyhow!("failed to request work conn: {e}"))?;
+    }
+    // When pool_count > 0, the initial prefetch + replenish mechanism
+    // keeps the pool warm. No explicit request needed — replenish_pool()
+    // below handles it.
 
-    let mut work_conn = {
-        let mut rx = work_conn_rx.lock().await;
-        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
-            Ok(Some(conn)) => conn,
-            Ok(None) => anyhow::bail!("work conn channel closed"),
-            Err(_) => anyhow::bail!("timed out waiting for work conn"),
-        }
-    };
+    let mut work_conn = pool
+        .take(Duration::from_secs(10))
+        .await
+        .ok_or_else(|| anyhow::anyhow!("timed out waiting for work conn"))?;
+
+    control.replenish_pool();
 
     let (src_ip, src_port) = (peer_addr.ip().to_string(), peer_addr.port());
     let dst_addr = user_conn
@@ -305,20 +310,18 @@ async fn handle_udp_packet(
     let control = cm.get(&run_id)
         .ok_or_else(|| anyhow::anyhow!("control not found for run_id {run_id}"))?;
 
-    let (work_conn_rx, request_result) = {
-        let ctrl = control.read().await;
-        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
-    };
-    request_result.map_err(|e| anyhow::anyhow!("failed to request work conn: {e}"))?;
+    let pool = control.pool().clone();
+    if control.pool_count == 0 {
+        control.request_work_conn()
+            .map_err(|e| anyhow::anyhow!("failed to request work conn: {e}"))?;
+    }
 
-    let mut work_conn = {
-        let mut rx = work_conn_rx.lock().await;
-        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
-            Ok(Some(conn)) => conn,
-            Ok(None) => anyhow::bail!("work conn channel closed"),
-            Err(_) => anyhow::bail!("timed out waiting for work conn"),
-        }
-    };
+    let mut work_conn = pool
+        .take(Duration::from_secs(10))
+        .await
+        .ok_or_else(|| anyhow::anyhow!("timed out waiting for work conn"))?;
+
+    control.replenish_pool();
 
     let start = msg::StartWorkConn {
         proxy_name: Some(proxy_name.clone()),

@@ -353,6 +353,13 @@ pub fn build_server_tls_config(
         .map_err(|e| e.to_string())?;
 
     config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+    
+    // Enable TLS session resumption for QUIC
+    config.session_storage = rustls::server::ServerSessionMemoryCache::new(512);
+    // Set ticketer if available (session resumption for TLS 1.2)
+    if let Ok(ticketer) = rustls::crypto::ring::Ticketer::new() {
+        config.ticketer = ticketer;
+    }
 
     Ok(config)
 }

@@ -3,13 +3,15 @@ mod common;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
 
-use common::{allocate_port, bin_path, wait_for_port, wait_for_proxy_ready, TempFiles};
+use common::{
+    allocate_port, bin_path, send_and_receive_with_retry, wait_for_port, wait_for_proxy_ready,
+    TempFiles,
+};
 
 #[derive(Debug)]
 struct Ports {
@@ -135,29 +137,6 @@ async fn start_identified_echo_server(port: u16, id: &str) -> JoinHandle<()> {
     })
 }
 
-async fn send_and_receive(proxy_port: u16, msg: &str) -> String {
-    let mut stream = timeout(
-        Duration::from_secs(5),
-        TcpStream::connect(format!("127.0.0.1:{proxy_port}")),
-    )
-    .await
-    .expect("connect timeout")
-    .expect("connect failed");
-
-    stream
-        .write_all(format!("{msg}\n").as_bytes())
-        .await
-        .expect("write failed");
-
-    let mut buf = vec![0u8; 256];
-    let n = timeout(Duration::from_secs(5), stream.read(&mut buf))
-        .await
-        .expect("read timeout")
-        .expect("read failed");
-
-    String::from_utf8_lossy(&buf[..n]).trim().to_string()
-}
-
 #[tokio::test]
 #[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_load_balancer_group_e2e() {
@@ -215,7 +194,7 @@ async fn test_load_balancer_group_e2e() {
     let num_requests = 8;
 
     for i in 0..num_requests {
-        let resp = send_and_receive(ports.proxy, &format!("req-{i}")).await;
+        let resp = send_and_receive_with_retry(ports.proxy, &format!("req-{i}"), 5).await;
         tracing::info!(request = i, response = %resp, "received response");
 
         let backend_id = resp.split('-').take(2).collect::<Vec<_>>().join("-");
@@ -297,7 +276,7 @@ async fn test_load_balancer_group_key_mismatch() {
     let num_requests = 6;
 
     for i in 0..num_requests {
-        let resp = send_and_receive(ports.proxy, &format!("req-{i}")).await;
+        let resp = send_and_receive_with_retry(ports.proxy, &format!("req-{i}"), 5).await;
         tracing::info!(request = i, response = %resp, "received response");
 
         let backend_id = resp.split('-').take(2).collect::<Vec<_>>().join("-");

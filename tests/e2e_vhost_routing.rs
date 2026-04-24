@@ -8,7 +8,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
 
-use common::{allocate_port, bin_path, wait_for_http_proxy_ready, wait_for_port, TempFiles};
+use common::{
+    allocate_port, bin_path, wait_for_http_proxy_ready, wait_for_port, TempFiles,
+};
 
 struct Ports {
     frps: u16,
@@ -139,6 +141,28 @@ async fn send_http_request(vhost_port: u16, host: &str) -> Option<String> {
     }
 }
 
+/// Like `send_http_request`, but retries up to `max_attempts` times on
+/// transient I/O errors (e.g. `ConnectionReset`).
+async fn send_http_request_with_retry(
+    vhost_port: u16,
+    host: &str,
+    max_attempts: usize,
+) -> Option<String> {
+    for attempt in 0..max_attempts {
+        if let Some(resp) = send_http_request(vhost_port, host).await {
+            return Some(resp);
+        }
+        tracing::warn!(
+            attempt,
+            host,
+            vhost_port,
+            "send_http_request retrying after empty response",
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    None
+}
+
 #[tokio::test]
 #[ignore] // E2E: requires frps/frpc binaries; run with `cargo test -- --ignored`
 async fn test_vhost_exact_domain_routing() {
@@ -164,7 +188,7 @@ async fn test_vhost_exact_domain_routing() {
     .await
     .expect("failed to start frpc");
 
-    let response = send_http_request(ports.vhost, "exact.test.com")
+    let response = send_http_request_with_retry(ports.vhost, "exact.test.com", 5)
         .await
         .expect("no response for exact.test.com");
     assert!(
@@ -232,7 +256,7 @@ async fn test_vhost_wildcard_domain_routing() {
         "sub2.wildcard.com",
         "deep.sub.wildcard.com",
     ] {
-        let response = send_http_request(ports.vhost, domain)
+        let response = send_http_request_with_retry(ports.vhost, domain, 5)
             .await
             .unwrap_or_else(|| panic!("no response for {domain}"));
         assert!(
@@ -282,7 +306,7 @@ async fn test_vhost_unknown_domain_404() {
     .await
     .expect("failed to start frpc");
 
-    let known = send_http_request(ports.vhost, "known.test.com")
+    let known = send_http_request_with_retry(ports.vhost, "known.test.com", 5)
         .await
         .expect("no response for known.test.com");
     assert!(

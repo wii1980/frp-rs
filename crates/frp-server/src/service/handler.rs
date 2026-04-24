@@ -6,11 +6,12 @@ use frp_common::msg;
 use frp_common::transport::tls as tls_transport;
 use frp_common::transport::QuicListener;
 use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter};
+use tokio::io::AsyncWriteExt;
 use crate::control::OutMsg;
 use crate::control_manager::ControlManager;
 use crate::nat_hole::NatHoleCoordinator;
 use crate::port_manager::PortManager;
-use crate::proxy::join;
+use crate::proxy::{join, join_with_options};
 use crate::proxy_registry::ProxyRegistry;
 
 /// Route a stream based on its first byte (work conn, visitor conn, or control).
@@ -57,10 +58,8 @@ where
                 return Ok(());
             };
 
-            let ctrl = control.read().await;
-            if let Err(e) = ctrl.deliver_work_conn(stream) {
-                tracing::warn!(run_id = %client_run_id, error = %e, "failed to deliver TLS work conn");
-            }
+            let pool = control.pool().clone();
+            pool.deliver(Box::new(stream));
             Ok(())
         }
         msg::TYPE_NEW_VISITOR_CONN => {
@@ -75,13 +74,14 @@ where
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_stcp_visitor_connection_tls<S>(
     mut visitor_stream: S,
     cm: Arc<ControlManager>,
     pr: Arc<ProxyRegistry>,
 ) -> anyhow::Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let (msg_type, payload) = msg::read_raw(&mut visitor_stream).await?;
     if msg_type != msg::TYPE_NEW_VISITOR_CONN {
@@ -131,41 +131,28 @@ where
         return Ok(());
     };
 
-    let (work_conn_rx, request_result) = {
-        let ctrl = control.read().await;
-        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
-    };
-    if let Err(e) = request_result {
+    let pool = control.pool().clone();
+    if control.pool_count == 0 {
+        if let Err(e) = control.request_work_conn() {
+            let resp = msg::NewVisitorConnResp {
+                proxy_name: Some(proxy_name.clone()),
+                error: Some(format!("failed to request work conn: {e}")),
+            };
+            let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+            return Ok(());
+        }
+    }
+
+    let Some(mut work_conn) = pool.take(Duration::from_secs(10)).await else {
         let resp = msg::NewVisitorConnResp {
             proxy_name: Some(proxy_name.clone()),
-            error: Some(format!("failed to request work conn: {e}")),
+            error: Some("timed out waiting for work conn".to_string()),
         };
         let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
         return Ok(());
-    }
-
-    let mut work_conn = {
-        let mut rx = work_conn_rx.lock().await;
-        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
-            Ok(Some(conn)) => conn,
-            Ok(None) => {
-                let resp = msg::NewVisitorConnResp {
-                    proxy_name: Some(proxy_name.clone()),
-                    error: Some("work conn channel closed".to_string()),
-                };
-                let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
-                return Ok(());
-            }
-            Err(_) => {
-                let resp = msg::NewVisitorConnResp {
-                    proxy_name: Some(proxy_name.clone()),
-                    error: Some("timed out waiting for work conn".to_string()),
-                };
-                let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
-                return Ok(());
-            }
-        }
     };
+
+    control.replenish_pool();
 
     let resp = msg::NewVisitorConnResp {
         proxy_name: Some(proxy_name.clone()),
@@ -184,7 +171,19 @@ where
     msg::write_msg(&mut work_conn, msg::TYPE_START_WORK_CONN, &start).await?;
 
     tracing::debug!(proxy = %proxy_name, "bridging TLS STCP visitor<->work conn");
-    if let Err(e) = join(visitor_stream, work_conn).await {
+
+    let (use_enc, use_comp, enc_token) = pr
+        .get(&proxy_name)
+        .map(|p| (p.use_encryption, p.use_compression, p.auth_token.clone()))
+        .unwrap_or_default();
+
+    let bridge_result = if use_enc || use_comp {
+        join_with_options(visitor_stream, work_conn, use_enc, use_comp, Some(enc_token.as_str())).await
+    } else {
+        join(visitor_stream, work_conn).await
+    };
+
+    if let Err(e) = bridge_result {
         tracing::debug!(proxy = %proxy_name, error = %e, "TLS STCP visitor join ended");
     }
     Ok(())
@@ -276,7 +275,7 @@ async fn run_yamux_session(
     vhost_https_port: u16,
     token: String,
 ) -> anyhow::Result<()> {
-    let mut session = frp_common::transport::yamux::new_server_session(stream, None);
+    let mut session = frp_common::transport::yamux::new_server_session(stream, Some(frp_common::transport::yamux::new_config()));
 
     tracing::debug!("yamux server session created");
 
@@ -439,10 +438,8 @@ async fn handle_incoming_work_conn(
         return Ok(());
     };
 
-    let ctrl = control.read().await;
-    if let Err(e) = ctrl.deliver_work_conn(stream) {
-        tracing::warn!(run_id = %client_run_id, error = %e, "failed to deliver work conn");
-    }
+    let pool = control.pool().clone();
+    pool.deliver(Box::new(stream));
     Ok(())
 }
 
@@ -451,6 +448,7 @@ async fn handle_incoming_work_conn(
 /// The visitor sends [`msg::NewVisitorConn`] on a fresh connection. We look
 /// up the proxy by name to find the owning control, request a work connection,
 /// then bridge the visitor stream with the work connection.
+#[allow(clippy::too_many_lines)]
 async fn handle_stcp_visitor_connection(
     mut visitor_stream: tokio::net::TcpStream,
     cm: Arc<ControlManager>,
@@ -504,41 +502,28 @@ async fn handle_stcp_visitor_connection(
         return Ok(());
     };
 
-    let (work_conn_rx, request_result) = {
-        let ctrl = control.read().await;
-        (ctrl.work_conn_receiver(), ctrl.request_work_conn())
-    };
-    if let Err(e) = request_result {
+    let pool = control.pool().clone();
+    if control.pool_count == 0 {
+        if let Err(e) = control.request_work_conn() {
+            let resp = msg::NewVisitorConnResp {
+                proxy_name: Some(proxy_name.clone()),
+                error: Some(format!("failed to request work conn: {e}")),
+            };
+            let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
+            return Ok(());
+        }
+    }
+
+    let Some(mut work_conn) = pool.take(Duration::from_secs(10)).await else {
         let resp = msg::NewVisitorConnResp {
             proxy_name: Some(proxy_name.clone()),
-            error: Some(format!("failed to request work conn: {e}")),
+            error: Some("timed out waiting for work conn".to_string()),
         };
         let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
         return Ok(());
-    }
-
-    let mut work_conn = {
-        let mut rx = work_conn_rx.lock().await;
-        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
-            Ok(Some(conn)) => conn,
-            Ok(None) => {
-                let resp = msg::NewVisitorConnResp {
-                    proxy_name: Some(proxy_name.clone()),
-                    error: Some("work conn channel closed".to_string()),
-                };
-                let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
-                return Ok(());
-            }
-            Err(_) => {
-                let resp = msg::NewVisitorConnResp {
-                    proxy_name: Some(proxy_name.clone()),
-                    error: Some("timed out waiting for work conn".to_string()),
-                };
-                let _ = msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await;
-                return Ok(());
-            }
-        }
     };
+
+    control.replenish_pool();
 
     let resp = msg::NewVisitorConnResp {
         proxy_name: Some(proxy_name.clone()),
@@ -546,9 +531,15 @@ async fn handle_stcp_visitor_connection(
     };
     msg::write_msg(&mut visitor_stream, msg::TYPE_NEW_VISITOR_CONN_RESP, &resp).await?;
 
+    // Use the visitor_stream's peer_addr as src (on the stcp bridged network)
+    let src_addr = visitor_stream
+        .peer_addr()
+        .ok()
+        .map(|a| a.ip().to_string());
+
     let start = msg::StartWorkConn {
         proxy_name: Some(proxy_name.clone()),
-        src_addr: None,
+        src_addr,
         dst_addr: None,
         src_port: None,
         dst_port: None,
@@ -557,7 +548,19 @@ async fn handle_stcp_visitor_connection(
     msg::write_msg(&mut work_conn, msg::TYPE_START_WORK_CONN, &start).await?;
 
     tracing::debug!(proxy = %proxy_name, "bridging STCP visitor<->work conn");
-    if let Err(e) = join(visitor_stream, work_conn).await {
+
+    let (use_enc, use_comp, enc_token) = pr
+        .get(&proxy_name)
+        .map(|p| (p.use_encryption, p.use_compression, p.auth_token.clone()))
+        .unwrap_or_default();
+
+    let bridge_result = if use_enc || use_comp {
+        join_with_options(visitor_stream, work_conn, use_enc, use_comp, Some(enc_token.as_str())).await
+    } else {
+        join(visitor_stream, work_conn).await
+    };
+
+    if let Err(e) = bridge_result {
         tracing::debug!(proxy = %proxy_name, error = %e, "STCP visitor join ended");
     }
     Ok(())
@@ -576,7 +579,7 @@ async fn handle_generic_control_connection<S>(
     token: String,
 ) -> anyhow::Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     // Use raw split halves so we do not over-read past LoginResp. After login,
     // the control channel switches to AES-128-CFB (matching Go frps behavior).
@@ -608,20 +611,17 @@ where
 
     let run_id = uuid::Uuid::new_v4().to_string();
 
-    let (msg_tx, msg_rx) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
-    let (work_conn_tx, work_conn_rx) =
-        tokio::sync::mpsc::unbounded_channel::<Box<dyn frp_common::transport::connector::AsyncStream>>();
+    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel::<OutMsg>();
 
     let mut control = crate::control::Control::new(
         login.clone(),
-        msg_tx,
-        work_conn_tx,
-        work_conn_rx,
+        msg_tx.clone(),
     );
     control.run_id = run_id.clone();
 
     cm.add(control);
-    tracing::info!(run_id = %run_id, "control registered");
+    cm.prefetch_pool(&run_id);
+    tracing::info!(run_id = %run_id, pool_count = ?login.pool_count, "control registered, prefetched work connections");
 
     let resp = msg::LoginResp {
         version: Some("0.1.0".into()),
@@ -634,11 +634,30 @@ where
     // after sending the plaintext LoginResp (see Go server/control.go). Mirror
     // that behavior here so the Go client can talk to us.
     let mut reader = GoCompatCryptoReader::new(reader, &token);
+    // Wrap writer in BufWriter to coalesce the 3 small writes from
+    // msg::write_msg (1-byte type + 8-byte length + N-byte payload) into
+    // a single TCP segment. Without this, each ReqWorkConn sends 3+ TCP
+    // writes, which becomes a serial bottleneck under high concurrency.
+    let writer = tokio::io::BufWriter::with_capacity(4096, writer);
     let mut writer = GoCompatCryptoWriter::new(writer, &token);
 
+    // Run a single message_loop that handles both outbound ReqWorkConn (from
+    // proxy runners) and inbound messages (from client) via tokio::select!.
+    // Merging eliminates the scheduling overhead of a separate writer task on
+    // the single-threaded runtime.
     let result = message_loop(
-        &mut reader, &mut writer, msg_rx, &run_id, &cm, &pm, &pr, &verifier, &nat_hole,
-        vhost_http_port, vhost_https_port, &token,
+        &mut reader,
+        &mut writer,
+        &mut msg_rx,
+        &run_id,
+        &cm,
+        &pm,
+        &pr,
+        &verifier,
+        &nat_hole,
+        vhost_http_port,
+        vhost_https_port,
+        &token,
     )
     .await;
 
@@ -688,17 +707,16 @@ pub(super) async fn run_quic_listener(
     }
 }
 
-/// Main message loop after successful login.
+/// Combined message loop handling both inbound messages and `ReqWorkConn` requests.
 ///
-/// Runs two concurrent pipelines over the same control connection:
-/// 1. inbound: decoding messages from the client
-/// 2. outbound: honoring [`OutMsg`] requests coming from other tasks (e.g.
-///    proxy runners asking the client to open a new work connection).
+/// Merges what was previously separate `writer_task` and `reader_task` into a
+/// single `tokio::select!` loop, eliminating task-switching overhead on the
+/// single-threaded runtime.
 #[allow(clippy::too_many_arguments)]
 async fn message_loop(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
-    mut msg_rx: tokio::sync::mpsc::UnboundedReceiver<OutMsg>,
+    msg_rx: &mut tokio::sync::mpsc::UnboundedReceiver<OutMsg>,
     run_id: &str,
     cm: &Arc<ControlManager>,
     pm: &Arc<PortManager>,
@@ -712,21 +730,40 @@ async fn message_loop(
     loop {
         tokio::select! {
             biased;
-
             out = msg_rx.recv() => {
                 match out {
                     Some(OutMsg::ReqWorkConn) => {
+                        let _span = tracing::debug_span!("write_req_work_conn");
+                        let start = std::time::Instant::now();
+                        let payload = serde_json::to_vec(&msg::ReqWorkConn {})?;
+                        let length = i64::try_from(payload.len())?;
+
                         msg::write_msg(writer, msg::TYPE_REQ_WORK_CONN, &msg::ReqWorkConn {}).await?;
+                        let mut count = 1u32;
+
+                        while let Ok(OutMsg::ReqWorkConn) = msg_rx.try_recv() {
+                            writer.write_u8(msg::TYPE_REQ_WORK_CONN).await?;
+                            writer.write_all(&length.to_be_bytes()).await?;
+                            writer.write_all(&payload).await?;
+                            count += 1;
+                        }
+
+                        if count > 1 {
+                            writer.flush().await?;
+                        }
+
+                        let elapsed = start.elapsed();
+                        tracing::debug!(count, ?elapsed, "batch wrote ReqWorkConn");
                     }
                     None => {
-                        // All senders dropped (control teardown initiated).
+                        tracing::debug!("message_loop: msg_rx closed");
                         return Ok(());
                     }
                 }
             }
 
-            incoming = msg::read_raw(reader) => {
-                let (msg_type, payload) = match incoming {
+            result = msg::read_raw(reader) => {
+                let (msg_type, payload) = match result {
                     Ok(v) => v,
                     Err(e) => {
                         if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
@@ -747,7 +784,7 @@ async fn message_loop(
                         handle_new_proxy(&payload, writer, run_id, cm, pm, pr, vhost_http_port, vhost_https_port, token).await?;
                     }
                     msg::TYPE_CLOSE_PROXY => {
-                        handle_close_proxy(&payload, writer, run_id, cm, pm, pr).await?;
+                        handle_close_proxy(&payload, writer, run_id, cm, pm, pr)?;
                     }
                     msg::TYPE_NEW_VISITOR_CONN => {
                         handle_new_visitor_conn(&payload, writer, run_id, cm, pr).await?;
@@ -858,11 +895,10 @@ async fn handle_new_proxy(
     }
 
     // Get control and store proxy info
-    if let Some(control) = cm.get(run_id) {
-        let mut ctrl = control.write().await;
+    if cm.get(run_id).is_some() {
         if remote_port > 0 {
             if let Ok(p) = u16::try_from(remote_port.unsigned_abs()) {
-                ctrl.add_proxy_port(proxy_name.clone(), p);
+                let _ = cm.add_proxy_port(run_id, proxy_name.clone(), p);
             }
         }
 
@@ -1009,7 +1045,7 @@ async fn handle_new_proxy(
 }
 
 /// Handle `CloseProxy` message - close an existing proxy.
-async fn handle_close_proxy(
+fn handle_close_proxy(
     payload: &[u8],
     _writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     run_id: &str,
@@ -1026,12 +1062,9 @@ async fn handle_close_proxy(
         "close proxy request"
     );
 
-    if let Some(control) = cm.get(run_id) {
-        let mut ctrl = control.write().await;
-        if let Some(port) = ctrl.remove_proxy_port(&proxy_name) {
-            pm.release(port);
-            tracing::info!(proxy_name = %proxy_name, port = port, "port released");
-        }
+    if let Some(port) = cm.remove_proxy_port(run_id, &proxy_name) {
+        pm.release(port);
+        tracing::info!(proxy_name = %proxy_name, port = port, "port released");
     }
 
     // Unregister and shutdown the proxy
@@ -1240,7 +1273,6 @@ mod tests {
 
         let mut writer = Vec::new();
         handle_close_proxy(&payload, &mut writer, "test-run-id", &cm, &pm, &pr)
-            .await
             .unwrap();
     }
 
@@ -1271,7 +1303,6 @@ mod tests {
 
         let mut writer = Vec::new();
         handle_close_proxy(&payload, &mut writer, "test-run-id", &cm, &pm, &pr)
-            .await
             .unwrap();
 
         // Verify port is released

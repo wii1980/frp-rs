@@ -1,9 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
 use tokio::sync::broadcast;
 
 use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter, SnappyReader, SnappyWriter};
+
+const BUF_CAPACITY: usize = 256 * 1024;  // 256KB buffer capacity
+const COPY_BUF_SIZE: usize = 256 * 1024;  // 256KB copy buffer size
 
 /// Bidirectional data copy between two streams.
 ///
@@ -21,7 +24,7 @@ where
 {
     let mut a = a;
     let mut b = b;
-    match tokio::io::copy_bidirectional(&mut a, &mut b).await {
+    match tokio::io::copy_bidirectional_with_sizes(&mut a, &mut b, COPY_BUF_SIZE, COPY_BUF_SIZE).await {
         Ok(_) => Ok(()),
         Err(e) if matches!(
             e.kind(),
@@ -39,12 +42,7 @@ where
 ///
 /// In frp's proxy model, encryption/compression is applied **only** to the work
 /// connection side (stream B). The user connection side (stream A) remains
-/// plaintext so external users are unaware of the encryption layer.
-///
-/// Data flow:
-/// ```text
-/// user_conn (plaintext) ──► server ◄──► work_conn (encrypted/compressed) ──► client ◄──► local service (plaintext)
-/// ```
+/// plaintext.
 ///
 /// # Arguments
 /// * `a` - First stream (user connection — stays plaintext)
@@ -66,32 +64,19 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Send,
     B: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    // Stream A (user connection) stays plaintext — no wrapping.
     let (a_reader, a_writer) = tokio::io::split(a);
     let mut a_joined = tokio::io::join(a_reader, a_writer);
 
-    // Stream B (work connection) gets encryption/compression wrappers.
     let (b_reader, b_writer) = tokio::io::split(b);
-    let mut b_reader: Box<dyn AsyncRead + Unpin + Send> = Box::new(b_reader);
-    let mut b_writer: Box<dyn AsyncWrite + Unpin + Send> = Box::new(b_writer);
 
-    if use_encryption {
-        if let Some(token) = encryption_token {
-            b_reader = Box::new(GoCompatCryptoReader::new(b_reader, token));
-            b_writer = Box::new(GoCompatCryptoWriter::new(b_writer, token));
-        } else {
-            tracing::warn!("encryption enabled but no token provided, skipping");
-        }
-    }
-
-    if use_compression {
-        b_reader = Box::new(SnappyReader::new(b_reader));
-        b_writer = Box::new(SnappyWriter::new(b_writer));
-    }
+    // Use enum dispatch instead of Box<dyn> to eliminate vtable overhead
+    // and enable full monomorphization for each (encryption, compression) combo.
+    let b_reader = make_reader(b_reader, use_encryption, use_compression, encryption_token);
+    let b_writer = make_writer(b_writer, use_encryption, use_compression, encryption_token);
 
     let mut b_joined = tokio::io::join(b_reader, b_writer);
 
-    match tokio::io::copy_bidirectional(&mut a_joined, &mut b_joined).await {
+    match tokio::io::copy_bidirectional_with_sizes(&mut a_joined, &mut b_joined, COPY_BUF_SIZE, COPY_BUF_SIZE).await {
         Ok(_) => Ok(()),
         Err(e) if matches!(
             e.kind(),
@@ -102,6 +87,164 @@ where
                 | std::io::ErrorKind::NotConnected
         ) => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enum-dispatch helpers that replace Box<dyn AsyncRead/AsyncWrite>
+// ---------------------------------------------------------------------------
+
+type BufR<R> = BufReader<R>;
+type CryptR<R> = GoCompatCryptoReader<R>;
+type CompR<R> = SnappyReader<R>;
+type BufW<R> = BufWriter<R>;
+type CryptW<R> = GoCompatCryptoWriter<R>;
+type CompW<R> = SnappyWriter<R>;
+
+// Four reader layouts — each fully monomorphized.
+enum ReaderStack<R>
+where
+    R: AsyncRead + Unpin + Send,
+{
+    Plain(BufR<R>),
+    Encrypted(CryptR<BufR<R>>),
+    Compressed(CompR<BufR<R>>),
+    Both(CompR<CryptR<BufR<R>>>),
+}
+
+impl<R: AsyncRead + Unpin + Send> AsyncRead for ReaderStack<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(r) => std::pin::Pin::new(r).poll_read(cx, buf),
+            Self::Encrypted(r) => std::pin::Pin::new(r).poll_read(cx, buf),
+            Self::Compressed(r) => std::pin::Pin::new(r).poll_read(cx, buf),
+            Self::Both(r) => std::pin::Pin::new(r).poll_read(cx, buf),
+        }
+    }
+}
+
+fn make_reader<R>(
+    reader: R,
+    use_encryption: bool,
+    use_compression: bool,
+    encryption_token: Option<&str>,
+) -> ReaderStack<R>
+where
+    R: AsyncRead + Unpin + Send,
+{
+    match (use_compression, use_encryption, encryption_token) {
+        (false, false, _) => ReaderStack::Plain(BufReader::with_capacity(BUF_CAPACITY, reader)),
+        (false, true, Some(token)) => ReaderStack::Encrypted(GoCompatCryptoReader::new(
+            BufReader::with_capacity(BUF_CAPACITY, reader),
+            token,
+        )),
+        (false, true, None) => {
+            tracing::warn!("encryption enabled but no token provided, skipping");
+            ReaderStack::Plain(BufReader::with_capacity(BUF_CAPACITY, reader))
+        }
+        (true, false, _) => ReaderStack::Compressed(SnappyReader::new(
+            BufReader::with_capacity(BUF_CAPACITY, reader),
+        )),
+        (true, true, Some(token)) => ReaderStack::Both(SnappyReader::new(GoCompatCryptoReader::new(
+            BufReader::with_capacity(BUF_CAPACITY, reader),
+            token,
+        ))),
+        (true, true, None) => {
+            tracing::warn!("encryption enabled but no token provided, skipping");
+            ReaderStack::Compressed(SnappyReader::new(
+                BufReader::with_capacity(BUF_CAPACITY, reader),
+            ))
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+// Four writer layouts — each fully monomorphized.
+enum WriterStack<R>
+where
+    R: AsyncWrite + Unpin + Send,
+{
+    Plain(BufW<R>),
+    Encrypted(CryptW<BufW<R>>),
+    Compressed(CompW<BufW<R>>),
+    Both(Box<CompW<CryptW<BufW<R>>>>),
+}
+
+impl<R: AsyncWrite + Unpin + Send> AsyncWrite for WriterStack<R> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+            Self::Encrypted(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+            Self::Compressed(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+            Self::Both(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(w) => std::pin::Pin::new(w).poll_flush(cx),
+            Self::Encrypted(w) => std::pin::Pin::new(w).poll_flush(cx),
+            Self::Compressed(w) => std::pin::Pin::new(w).poll_flush(cx),
+            Self::Both(w) => std::pin::Pin::new(w).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+            Self::Encrypted(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+            Self::Compressed(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+            Self::Both(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+        }
+    }
+}
+
+fn make_writer<R>(
+    writer: R,
+    use_encryption: bool,
+    use_compression: bool,
+    encryption_token: Option<&str>,
+) -> WriterStack<R>
+where
+    R: AsyncWrite + Unpin + Send,
+{
+    match (use_compression, use_encryption, encryption_token) {
+        (false, false, _) => WriterStack::Plain(BufWriter::with_capacity(BUF_CAPACITY, writer)),
+        (false, true, Some(token)) => WriterStack::Encrypted(GoCompatCryptoWriter::new(
+            BufWriter::with_capacity(BUF_CAPACITY, writer),
+            token,
+        )),
+        (false, true, None) => {
+            tracing::warn!("encryption enabled but no token provided, skipping");
+            WriterStack::Plain(BufWriter::with_capacity(BUF_CAPACITY, writer))
+        }
+        (true, false, _) => WriterStack::Compressed(SnappyWriter::new(
+            BufWriter::with_capacity(BUF_CAPACITY, writer),
+        )),
+        (true, true, Some(token)) => WriterStack::Both(Box::new(SnappyWriter::new(GoCompatCryptoWriter::new(
+            BufWriter::with_capacity(BUF_CAPACITY, writer),
+            token,
+        )))),
+        (true, true, None) => {
+            tracing::warn!("encryption enabled but no token provided, skipping");
+            WriterStack::Compressed(SnappyWriter::new(
+                BufWriter::with_capacity(BUF_CAPACITY, writer),
+            ))
+        }
     }
 }
 
@@ -232,6 +375,7 @@ impl TcpProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn test_tcp_proxy_new() {
@@ -247,6 +391,119 @@ mod tests {
         assert_eq!(proxy.name(), "dns");
         assert_eq!(proxy.local_addr(), "8.8.8.8:53");
         assert_eq!(proxy.remote_port(), 6053);
+    }
+
+    #[tokio::test]
+    async fn test_server_join_with_options_encryption() {
+        let (mut a_client, a_server) = tokio::io::duplex(8192);
+        let (mut b_client, b_server) = tokio::io::duplex(8192);
+
+        let relay = tokio::spawn(async move {
+            join_with_options(a_server, b_server, true, false, Some("test-token")).await
+        });
+
+        // Write plaintext to A (user side); B's writer encrypts, so b_client receives ciphertext.
+        a_client.write_all(b"hello encrypted").await.unwrap();
+        a_client.shutdown().await.unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let n = b_client.read(&mut buf).await.unwrap();
+        assert!(n > 0, "should receive data on B side");
+        assert_ne!(
+            &buf[..n],
+            b"hello encrypted",
+            "data should be encrypted, not plaintext"
+        );
+
+        drop(a_client);
+        drop(b_client);
+        relay.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_server_join_with_options_compression() {
+        let (mut a_client, a_server) = tokio::io::duplex(8192);
+        let (mut b_client, b_server) = tokio::io::duplex(8192);
+
+        let relay = tokio::spawn(async move {
+            join_with_options(a_server, b_server, false, true, None).await
+        });
+
+        // Write plaintext to A; B's writer compresses with Snappy framing.
+        a_client.write_all(b"hello compressed").await.unwrap();
+        a_client.shutdown().await.unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let n = b_client.read(&mut buf).await.unwrap();
+        assert!(n > 0, "should receive data on B side");
+        assert_ne!(
+            &buf[..n],
+            b"hello compressed",
+            "data should be compressed, not plaintext"
+        );
+
+        drop(a_client);
+        drop(b_client);
+        relay.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_server_join_with_options_encryption_and_compression() {
+        let (mut a_client, a_server) = tokio::io::duplex(8192);
+        let (mut b_client, b_server) = tokio::io::duplex(8192);
+
+        let relay = tokio::spawn(async move {
+            join_with_options(a_server, b_server, true, true, Some("test-token")).await
+        });
+
+        // Write plaintext to A; B's writer compresses then encrypts.
+        a_client
+            .write_all(b"hello encrypted and compressed")
+            .await
+            .unwrap();
+        a_client.shutdown().await.unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let n = b_client.read(&mut buf).await.unwrap();
+        assert!(n > 0, "should receive data on B side");
+        assert_ne!(
+            &buf[..n],
+            b"hello encrypted and compressed",
+            "data should be compressed+encrypted, not plaintext"
+        );
+
+        drop(a_client);
+        drop(b_client);
+        relay.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_server_join_with_options_encryption_no_token_logs_warning() {
+        let (mut a_client, a_server) = tokio::io::duplex(8192);
+        let (mut b_client, b_server) = tokio::io::duplex(8192);
+
+        // encryption=true but token=None → should behave like plaintext (encryption skipped).
+        let relay = tokio::spawn(async move {
+            join_with_options(a_server, b_server, true, false, None).await
+        });
+
+        a_client
+            .write_all(b"no token plaintext")
+            .await
+            .unwrap();
+        a_client.shutdown().await.unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let n = b_client.read(&mut buf).await.unwrap();
+        assert_eq!(
+            &buf[..n],
+            b"no token plaintext",
+            "without a token, encryption is skipped and data should be plaintext"
+        );
+
+        drop(a_client);
+        drop(b_client);
+        relay.await.unwrap().unwrap();
     }
 }
 
@@ -304,7 +561,20 @@ impl UdpProxy {
     /// Returns error if bind fails.
     pub async fn run(&self) -> anyhow::Result<()> {
         let listen_addr = format!("0.0.0.0:{}", self.remote_port);
-        let socket = tokio::net::UdpSocket::bind(&listen_addr).await?;
+        let socket = {
+            let bind_addr: std::net::SocketAddr = listen_addr.parse()
+                .map_err(|e| anyhow::anyhow!("invalid bind address {listen_addr}: {e}"))?;
+            let sock = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            sock.set_recv_buffer_size(4 * 1024 * 1024).ok();
+            sock.set_send_buffer_size(4 * 1024 * 1024).ok();
+            sock.bind(&bind_addr.into())?;
+            sock.set_nonblocking(true)?;
+            tokio::net::UdpSocket::from_std(sock.into())?
+        };
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         tracing::info!(
@@ -315,7 +585,17 @@ impl UdpProxy {
         );
 
         let local_addr = self.local_addr();
-        let local_socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+        let local_socket = {
+            let sock = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            sock.set_recv_buffer_size(4 * 1024 * 1024).ok();
+            sock.set_send_buffer_size(4 * 1024 * 1024).ok();
+            sock.set_nonblocking(true)?;
+            tokio::net::UdpSocket::from_std(sock.into())?
+        };
         local_socket.connect(&local_addr).await?;
 
         let mut client_buf = vec![0u8; 65535];

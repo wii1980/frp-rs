@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -52,7 +53,7 @@ impl Connector {
         match self {
             Connector::Tcp(_) | Connector::Tls(_) => {},
             Connector::Quic(c) => c.close().await,
-            Connector::Yamux(c) => c.close().await,
+            Connector::Yamux(c) => c.close(),
         }
     }
 
@@ -86,6 +87,7 @@ impl TcpConnector {
     /// Returns error if connection fails.
     pub async fn connect(&self, addr: &str) -> Result<Box<dyn AsyncStream>> {
         let stream = TcpStream::connect(addr).await?;
+        stream.set_nodelay(true)?;
         Ok(Box::new(stream))
     }
 
@@ -132,6 +134,7 @@ impl TlsConnector {
     /// Returns error if connection or TLS handshake fails.
     pub async fn connect(&self, addr: &str) -> Result<Box<dyn AsyncStream>> {
         let mut tcp_stream = TcpStream::connect(addr).await?;
+        tcp_stream.set_nodelay(true)?;
 
         // Go frp requires a single `0x17` byte before the TLS handshake.
         super::tls::write_tls_first_byte(&mut tcp_stream).await
@@ -163,94 +166,106 @@ struct ActiveMuxSession {
     _join: tokio::task::JoinHandle<()>,
 }
 
-enum YamuxSessionState {
-    Uninitialized,
-    Active(ActiveMuxSession),
-    Closed,
-}
-
+/// Lock-free Yamux connector.
+///
+/// After the first successful connection, `session` is populated in an
+/// `OnceLock`.  All subsequent `connect()` calls skip the Mutex entirely
+/// (fast path: atomic load + clone `Control` + `open_stream()`).
+/// `Control` is `Clone` (cheap — just an `Arc` bump), and internally it is
+/// a channel sender (`mpsc::Sender<Command>`) — already lock-free.
+///
+/// The `init_lock` Mutex is used **only** during the one-time lazy
+/// initialization — once `session` is set, the Mutex is never touched again.
 #[derive(Clone)]
 pub struct YamuxConnector {
-    inner: Arc<Mutex<YamuxSessionState>>,
     base: Arc<Connector>,
     keepalive_secs: u64,
+    session: Arc<std::sync::OnceLock<ActiveMuxSession>>,
+    closed: Arc<AtomicBool>,
+    init_lock: Arc<Mutex<bool>>,
 }
 
 impl YamuxConnector {
     #[must_use]
     pub fn new(base: Connector, keepalive_secs: u64) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(YamuxSessionState::Uninitialized)),
             base: Arc::new(base),
             keepalive_secs,
+            session: Arc::new(std::sync::OnceLock::new()),
+            closed: Arc::new(AtomicBool::new(false)),
+            init_lock: Arc::new(Mutex::new(false)),
         }
     }
 
     /// Connect by opening a new yamux sub-stream (initializing session if needed).
     ///
-    /// A background task is spawned to drive the yamux session (flush frames,
-    /// process incoming data, handle keepalives). Sub-streams are opened via
-    /// the [`tokio_yamux::Control`] handle which communicates with the
-    /// background task through an internal command channel.
+    /// **Fast path** (after first init — no Mutex): atomically checks `closed` and
+    /// `session.get()`, then calls `control.open_stream()` directly.  The
+    /// `tokio_yamux::Control` is internally a channel sender — already lock-free.
+    ///
+    /// **Slow path** (first call — takes `init_lock` Mutex once): establishes the
+    /// base TCP connection, spawns the yamux background driver, populates
+    /// `session` in the `OnceLock`, then opens the first sub-stream.
     ///
     /// # Errors
     /// Returns error if the session is closed, or connection/stream open fails.
     pub async fn connect(&self, addr: &str) -> Result<Box<dyn AsyncStream>> {
-        let mut guard = self.inner.lock().await;
+        if let Some(session) = self.session.get() {
+            let mut ctrl = session.control.clone();
+            let sub = ctrl
+                .open_stream()
+                .await
+                .map_err(|e| anyhow::anyhow!("yamux open_stream: {e}"))?;
+            return Ok(Box::new(sub) as Box<dyn AsyncStream>);
+        }
 
-        match &mut *guard {
-            YamuxSessionState::Closed => {
-                anyhow::bail!("yamux session is closed");
-            }
-            YamuxSessionState::Active(active) => {
-                let stream = active
-                    .control
-                    .open_stream()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("yamux open_stream: {e}"))?;
-                Ok(Box::new(stream) as Box<dyn AsyncStream>)
-            }
-            YamuxSessionState::Uninitialized => {
-                let stream = self.base.connect(addr).await?;
+        let _guard = self.init_lock.lock().await;
 
-                let config = tokio_yamux::Config {
-                    max_stream_window_size: 6 * 1024 * 1024,
-                    enable_keepalive: true,
-                    keepalive_interval: std::time::Duration::from_secs(self.keepalive_secs),
-                    ..Default::default()
-                };
+        if let Some(session) = self.session.get() {
+            let mut ctrl = session.control.clone();
+            let sub = ctrl
+                .open_stream()
+                .await
+                .map_err(|e| anyhow::anyhow!("yamux open_stream: {e}"))?;
+            return Ok(Box::new(sub) as Box<dyn AsyncStream>);
+        }
 
-                let session = tokio_yamux::Session::new_client(stream, config);
-                let control = session.control();
+        if self.closed.load(Ordering::Acquire) {
+            anyhow::bail!("yamux session is closed");
+        }
 
-                // Spawn a background task to continuously poll the yamux session.
-                // This is required to drive the yamux protocol: flushing outgoing
-                // frames, processing incoming frames, handling keepalives, and
-                // delivering ACKs for SYN (open_stream) requests.
-                let join = tokio::spawn(async move {
-                    use futures_util::StreamExt;
-                    let mut session = session;
-                    while session.next().await.is_some() {}
-                });
+        let stream = self.base.connect(addr).await?;
 
-                *guard = YamuxSessionState::Active(ActiveMuxSession {
-                    control,
-                    _join: join,
-                });
-                drop(guard);
+        let mut config = super::yamux::new_config();
+        config.enable_keepalive = true;
+        config.keepalive_interval = std::time::Duration::from_secs(self.keepalive_secs);
 
-                // Now that the background task is running, open the first sub-stream.
-                let mut guard = self.inner.lock().await;
-                let YamuxSessionState::Active(ref mut active) = *guard else {
-                    anyhow::bail!("yamux session state changed unexpectedly");
-                };
-                let sub = active
-                    .control
+        let yamux_session = tokio_yamux::Session::new_client(stream, config);
+        let control = yamux_session.control();
+
+        let join = tokio::spawn(async move {
+            use futures_util::StreamExt;
+            let mut session = yamux_session;
+            while session.next().await.is_some() {}
+        });
+
+        let active = ActiveMuxSession {
+            control,
+            _join: join,
+        };
+
+        let _ = self.session.set(active);
+
+        match self.session.get() {
+            Some(session) => {
+                let mut ctrl = session.control.clone();
+                let sub = ctrl
                     .open_stream()
                     .await
                     .map_err(|e| anyhow::anyhow!("yamux open_stream: {e}"))?;
                 Ok(Box::new(sub) as Box<dyn AsyncStream>)
             }
+            None => anyhow::bail!("yamux session state changed unexpectedly"),
         }
     }
 
@@ -259,9 +274,8 @@ impl YamuxConnector {
         "yamux"
     }
 
-    pub async fn close(&self) {
-        let mut guard = self.inner.lock().await;
-        *guard = YamuxSessionState::Closed;
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
     }
 }
 
