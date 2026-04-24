@@ -69,8 +69,7 @@ where
     })?;
 
     let (pool, request_result) = {
-        let ctrl = control.read().await;
-        (ctrl.pool().clone(), ctrl.request_work_conn())
+        (control.pool().clone(), control.request_work_conn())
     };
     request_result.map_err(|e| anyhow::anyhow!("failed to request work conn: {e}"))?;
 
@@ -188,8 +187,7 @@ async fn handle_vhost_https_conn(
     })?;
 
     let (pool, request_result) = {
-        let ctrl = control.read().await;
-        (ctrl.pool().clone(), ctrl.request_work_conn())
+        (control.pool().clone(), control.request_work_conn())
     };
     request_result.map_err(|e| anyhow::anyhow!("failed to request work conn: {e}"))?;
 
