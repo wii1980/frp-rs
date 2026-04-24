@@ -1,62 +1,80 @@
 //! Thread-local buffer pool for reducing allocation overhead.
 //!
-//! This module provides a simple thread-local pool of reusable byte buffers
-//! to reduce allocation frequency in high-throughput scenarios.
+//! Uses power-of-two bucket partitioning for O(1) lookups instead of linear
+//! scans.  Each bucket holds buffers whose capacity (when inserted) fell into
+//! that power-of-two range.  Bucket index = floor(log2(capacity)).
 
 use std::cell::RefCell;
+
+/// Number of power-of-two buckets (covers up to 2^31 = 2 GB).
+const NUM_BUCKETS: usize = 32;
 
 /// Thread-local buffer pool for byte vectors.
 #[derive(Debug)]
 pub struct BufferPool {
-    /// Pool of buffers keyed by capacity (rounded to nearest power of two).
-    buffers: RefCell<Vec<Vec<u8>>>,
-    /// Maximum number of buffers to keep in the pool.
+    /// Bucketed pool: `buckets[b]` holds buffers with capacity ≈ 2^b.
+    buckets: RefCell<[Vec<Vec<u8>>; NUM_BUCKETS]>,
+    /// Maximum number of buffers to keep across all buckets.
     max_pool_size: usize,
+    /// Current total across all buckets (cached to avoid O(N) sum).
+    total_count: RefCell<usize>,
+}
+
+fn bucket_index(capacity: usize) -> usize {
+    let bits = usize::BITS - capacity.leading_zeros();
+    // Round down to bucket: if capacity is a power of two, shift by 1 to get
+    // the same bin for same-sized buffers.  E.g. 1024 -> bucket 10 (not 9).
+    // `leading_zeros` on 0 is usize::BITS → saturate at NUM_BUCKETS - 1.
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        bits.saturating_sub(1).min(NUM_BUCKETS.saturating_sub(1) as u32) as usize
+    }
 }
 
 impl BufferPool {
     #[must_use]
     pub fn new(max_pool_size: usize) -> Self {
         Self {
-            buffers: RefCell::new(Vec::with_capacity(max_pool_size)),
+            buckets: RefCell::new(std::array::from_fn(|_| Vec::new())),
             max_pool_size,
+            total_count: RefCell::new(0),
         }
     }
 
     /// Get a buffer with at least the requested capacity.
     /// Returns a buffer from the pool if available, or allocates a new one.
     pub fn get(&self, min_capacity: usize) -> Vec<u8> {
-        let mut buffers = self.buffers.borrow_mut();
+        let mut buckets = self.buckets.borrow_mut();
+        let idx = bucket_index(min_capacity);
 
-        // Try to find a suitable buffer in the pool
-        for i in 0..buffers.len() {
-            if buffers[i].capacity() >= min_capacity {
-                let mut buffer = buffers.swap_remove(i);
-                buffer.clear();
+        // Scan from idx upward — a buffer in a higher bucket has larger capacity.
+        for i in idx..NUM_BUCKETS {
+            if let Some(buffer) = buckets[i].pop() {
+                *self.total_count.borrow_mut() -= 1;
                 return buffer;
             }
         }
 
-        // No suitable buffer found, allocate new one
         Vec::with_capacity(min_capacity)
     }
 
     /// Return a buffer to the pool for reuse.
     /// The buffer is only kept if the pool hasn't reached its maximum size.
-    pub fn put(&self, mut buffer: Vec<u8>) {
-        let mut buffers = self.buffers.borrow_mut();
-
-        if buffers.len() < self.max_pool_size {
-            buffer.clear();
-            buffers.push(buffer);
+    pub fn put(&self, buffer: Vec<u8>) {
+        let mut total = self.total_count.borrow_mut();
+        if *total >= self.max_pool_size {
+            return;
         }
-        // Otherwise buffer is dropped (freed)
+
+        let idx = bucket_index(buffer.capacity());
+        let mut buckets = self.buckets.borrow_mut();
+        buckets[idx].push(buffer);
+        *total += 1;
     }
 
     /// Get a buffer with exact capacity (rounded to next power of two).
     /// This is useful for standard buffer sizes like 64KB, 256KB, etc.
     pub fn get_sized(&self, size: usize) -> Vec<u8> {
-        // Round up to next power of two for better pool reuse
         let capacity = size.next_power_of_two();
         self.get(capacity)
     }

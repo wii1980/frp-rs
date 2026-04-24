@@ -134,6 +134,7 @@ tokio-yamux = { workspace = true }
 futures-util = { workspace = true }
 rand = "0.9"
 base64 = "0.22"
+rsa = "0.9"
 
 [lints]
 workspace = true
