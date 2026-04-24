@@ -5,8 +5,8 @@ use tokio::sync::broadcast;
 
 use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter, SnappyReader, SnappyWriter};
 
-const BUF_CAPACITY: usize = 64 * 1024;
-const COPY_BUF_SIZE: usize = 64 * 1024;
+const BUF_CAPACITY: usize = 256 * 1024;  // 256KB buffer capacity
+const COPY_BUF_SIZE: usize = 256 * 1024;  // 256KB copy buffer size
 
 /// Bidirectional data copy between two streams.
 ///
@@ -448,7 +448,20 @@ impl UdpProxy {
     /// Returns error if bind fails.
     pub async fn run(&self) -> anyhow::Result<()> {
         let listen_addr = format!("0.0.0.0:{}", self.remote_port);
-        let socket = tokio::net::UdpSocket::bind(&listen_addr).await?;
+        let socket = {
+            let bind_addr: std::net::SocketAddr = listen_addr.parse()
+                .map_err(|e| anyhow::anyhow!("invalid bind address {listen_addr}: {e}"))?;
+            let sock = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            sock.set_recv_buffer_size(4 * 1024 * 1024).ok();
+            sock.set_send_buffer_size(4 * 1024 * 1024).ok();
+            sock.bind(&bind_addr.into())?;
+            sock.set_nonblocking(true)?;
+            tokio::net::UdpSocket::from_std(sock.into())?
+        };
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         tracing::info!(
@@ -459,7 +472,17 @@ impl UdpProxy {
         );
 
         let local_addr = self.local_addr();
-        let local_socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+        let local_socket = {
+            let sock = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            sock.set_recv_buffer_size(4 * 1024 * 1024).ok();
+            sock.set_send_buffer_size(4 * 1024 * 1024).ok();
+            sock.set_nonblocking(true)?;
+            tokio::net::UdpSocket::from_std(sock.into())?
+        };
         local_socket.connect(&local_addr).await?;
 
         let mut client_buf = vec![0u8; 65535];
