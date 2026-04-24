@@ -30,7 +30,7 @@ pub fn new_server_tls_config(
         .with_single_cert(certs, key)
         .map_err(|e| e.to_string())?;
 
-    config.session_storage = rustls::server::ServerSessionMemoryCache::new(256);
+    config.session_storage = rustls::server::ServerSessionMemoryCache::new(512);
     config.ticketer = rustls::crypto::ring::Ticketer::new()
         .map_err(|e| format!("ticketer: {e}"))?;
 

@@ -213,12 +213,9 @@ impl YamuxConnector {
             YamuxSessionState::Uninitialized => {
                 let stream = self.base.connect(addr).await?;
 
-                let config = tokio_yamux::Config {
-                    max_stream_window_size: 6 * 1024 * 1024,
-                    enable_keepalive: true,
-                    keepalive_interval: std::time::Duration::from_secs(self.keepalive_secs),
-                    ..Default::default()
-                };
+                let mut config = super::yamux::new_config();
+                config.enable_keepalive = true;
+                config.keepalive_interval = std::time::Duration::from_secs(self.keepalive_secs);
 
                 let session = tokio_yamux::Session::new_client(stream, config);
                 let control = session.control();
