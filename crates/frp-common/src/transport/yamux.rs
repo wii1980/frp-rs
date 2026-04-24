@@ -5,8 +5,10 @@ use tokio_yamux::{Config, Session, StreamHandle};
 
 pub type YamuxStream = StreamHandle;
 
-/// Default maximum stream window size — matches client-side connector config.
-pub const DEFAULT_MAX_STREAM_WINDOW_SIZE: u32 = 8 * 1024 * 1024;
+/// Default maximum stream window size — 16 MB for higher throughput.
+/// Larger windows allow more in-flight data per yamux stream, reducing
+/// flow-control stalls during bulk transfers.
+pub const DEFAULT_MAX_STREAM_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
 
 #[must_use]
 pub fn new_config() -> Config {

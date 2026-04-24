@@ -211,11 +211,11 @@ impl<R: AsyncRead + Unpin> AsyncRead for SnappyReader<R> {
 /// encoder. Batching small writes into fewer, larger frames dramatically
 /// reduces per-frame overhead (header + CRC) and avoids the 37× throughput
 /// regression seen with many tiny writes.
-const WRITE_BUFFER_THRESHOLD: usize = 32 * 1024;
+const WRITE_BUFFER_THRESHOLD: usize = 16 * 1024;
 
 /// Hard cap on `write_buf` growth. Beyond this size we force-encode
 /// immediately to prevent unbounded memory accumulation under backpressure.
-const MAX_WRITE_BUF: usize = 256 * 1024;
+const MAX_WRITE_BUF: usize = 128 * 1024;
 
 pub struct SnappyWriter<W> {
     inner: W,

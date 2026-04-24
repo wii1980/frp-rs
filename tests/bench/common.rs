@@ -132,6 +132,11 @@ pub const PORTS_PERF_TCP_RUST: BenchPorts = BenchPorts {
     proxy_port: 23001,
     echo_port: 25000,
 };
+pub const PORTS_PERF_TCP_RUST_100MB: BenchPorts = BenchPorts {
+    frps_port: 23002,
+    proxy_port: 23003,
+    echo_port: 25001,
+};
 pub const PORTS_PERF_TCP_GO: BenchPorts = BenchPorts {
     frps_port: 23010,
     proxy_port: 23011,
@@ -191,6 +196,11 @@ pub const PORTS_PERF_YAMUX_RUST: BenchPorts = BenchPorts {
     frps_port: 23400,
     proxy_port: 23401,
     echo_port: 25400,
+};
+pub const PORTS_PERF_YAMUX_RUST_SMALL: BenchPorts = BenchPorts {
+    frps_port: 23402,
+    proxy_port: 23403,
+    echo_port: 25401,
 };
 pub const PORTS_PERF_YAMUX_GO: BenchPorts = BenchPorts {
     frps_port: 23410,

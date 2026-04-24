@@ -1,8 +1,5 @@
-use aes::cipher::{AsyncStreamCipher, KeyIvInit};
+use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-
-type Aes256CfbEnc = cfb_mode::Encryptor<aes::Aes256>;
-type Aes256CfbDec = cfb_mode::Decryptor<aes::Aes256>;
 
 const KEY_LEN: usize = 32;
 const IV_LEN: usize = 16;
@@ -21,9 +18,71 @@ pub fn derive_key(token: &str) -> [u8; KEY_LEN] {
 
 // ── Legacy CryptoReader / CryptoWriter (used by proxy connections) ──────────
 
+/// Internal AES-256-CFB encryptor that avoids Clone on every write.
+/// CFB mode is a self-synchronizing stream cipher — it mutates internal
+/// keystream state as it encrypts. The `cfb_mode::Encryptor` only supports
+/// consuming `encrypt(self, buf)`, forcing a Clone per call.
+/// We bypass this by operating on the raw AES cipher and shift register.
+struct Cfb256Encryptor {
+    cipher: aes::Aes256,
+    reg: [u8; 16],
+    pos: usize,
+}
+
+impl Cfb256Encryptor {
+    fn new(key: &[u8; 32], iv: &[u8; 16]) -> Self {
+        let cipher = aes::Aes256::new_from_slice(key).expect("invalid key");
+        let mut reg = [0u8; 16];
+        reg.copy_from_slice(iv);
+        Self { cipher, reg, pos: 16 }
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn encrypt(&mut self, buf: &mut [u8]) {
+        let mut i = 0;
+        while i < buf.len() {
+            if self.pos == 16 {
+                let mut block = GenericArray::clone_from_slice(&self.reg);
+                self.cipher.encrypt_block(&mut block);
+                self.reg.copy_from_slice(&block);
+                self.pos = 0;
+            }
+            let n = std::cmp::min(buf.len() - i, 16 - self.pos);
+            for j in 0..n {
+                let ct = buf[i + j] ^ self.reg[self.pos + j];
+                buf[i + j] = ct;
+                self.reg[self.pos + j] = ct;
+            }
+            self.pos += n;
+            i += n;
+        }
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn decrypt(&mut self, buf: &mut [u8]) {
+        let mut i = 0;
+        while i < buf.len() {
+            if self.pos == 16 {
+                let mut block = GenericArray::clone_from_slice(&self.reg);
+                self.cipher.encrypt_block(&mut block);
+                self.reg.copy_from_slice(&block);
+                self.pos = 0;
+            }
+            let n = std::cmp::min(buf.len() - i, 16 - self.pos);
+            for j in 0..n {
+                let ct = buf[i + j];
+                buf[i + j] = ct ^ self.reg[self.pos + j];
+                self.reg[self.pos + j] = ct;
+            }
+            self.pos += n;
+            i += n;
+        }
+    }
+}
+
 pub struct CryptoReader<R> {
     inner: R,
-    dec: Aes256CfbDec,
+    dec: Cfb256Encryptor,
 }
 
 impl<R: AsyncRead + Unpin> CryptoReader<R> {
@@ -32,7 +91,9 @@ impl<R: AsyncRead + Unpin> CryptoReader<R> {
     /// # Panics
     /// Panics if key or IV length is invalid for AES-256-CFB.
     pub fn new(inner: R, key: &[u8], iv: &[u8]) -> Self {
-        let dec = Aes256CfbDec::new_from_slices(key, iv).expect("invalid key/iv");
+        let key_arr: [u8; 32] = key.try_into().expect("key must be 32 bytes");
+        let iv_arr: [u8; 16] = iv.try_into().expect("iv must be 16 bytes");
+        let dec = Cfb256Encryptor::new(&key_arr, &iv_arr);
         Self { inner, dec }
     }
 
@@ -60,7 +121,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for CryptoReader<R> {
             std::task::Poll::Ready(Ok(())) => {
                 let filled = buf.filled_mut();
                 let new_data = &mut filled[before..];
-                this.dec.clone().decrypt(new_data);
+                if !new_data.is_empty() {
+                    this.dec.decrypt(new_data);
+                }
                 std::task::Poll::Ready(Ok(()))
             }
             other => other,
@@ -70,7 +133,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for CryptoReader<R> {
 
 pub struct CryptoWriter<W> {
     inner: W,
-    enc: Aes256CfbEnc,
+    enc: Cfb256Encryptor,
     crypt_buf: Vec<u8>,
 }
 
@@ -80,8 +143,10 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
     /// # Panics
     /// Panics if key or IV length is invalid for AES-256-CFB.
     pub fn new(inner: W, key: &[u8], iv: &[u8]) -> Self {
-        let enc = Aes256CfbEnc::new_from_slices(key, iv).expect("invalid key/iv");
-        Self { inner, enc, crypt_buf: Vec::with_capacity(256 * 1024) }  // 256KB encryption buffer
+        let key_arr: [u8; 32] = key.try_into().expect("key must be 32 bytes");
+        let iv_arr: [u8; 16] = iv.try_into().expect("iv must be 16 bytes");
+        let enc = Cfb256Encryptor::new(&key_arr, &iv_arr);
+        Self { inner, enc, crypt_buf: Vec::with_capacity(64 * 1024) }
     }
 
     /// Create a new crypto writer from auth token.
@@ -105,7 +170,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CryptoWriter<W> {
 
         this.crypt_buf.clear();
         this.crypt_buf.extend_from_slice(buf);
-        this.enc.clone().encrypt(&mut this.crypt_buf);
+        this.enc.encrypt(&mut this.crypt_buf);
 
         let pinned = std::pin::Pin::new(&mut this.inner);
         match pinned.poll_write(cx, &this.crypt_buf) {
@@ -138,8 +203,6 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CryptoWriter<W> {
 }
 
 // ── AES-128-CFB (Go-compatible, matches Go crypto/cipher.NewCFBEncrypter) ──
-
-use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 
 /// AES-128 CFB-128 encryptor matching Go's `crypto/cipher.NewCFBEncrypter`.
 ///
@@ -426,11 +489,11 @@ mod tests {
         let plaintext = b"hello frp crypto world!";
 
         let mut encrypted = plaintext.to_vec();
-        let enc = Aes256CfbEnc::new_from_slices(&key, &iv).unwrap();
-        enc.clone().encrypt(&mut encrypted);
+        let mut enc = Cfb256Encryptor::new(&key, &iv);
+        enc.encrypt(&mut encrypted);
 
-        let dec = Aes256CfbDec::new_from_slices(&key, &iv).unwrap();
-        dec.clone().decrypt(&mut encrypted);
+        let mut dec = Cfb256Encryptor::new(&key, &iv);
+        dec.decrypt(&mut encrypted);
         assert_eq!(&encrypted, plaintext);
     }
 

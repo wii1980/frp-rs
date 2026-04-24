@@ -54,7 +54,7 @@ async fn bench_perf_tcp_throughput_go_10mb() -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore]
 async fn bench_perf_tcp_throughput_rust_100mb() -> anyhow::Result<()> {
-    let ports = PORTS_PERF_TCP_RUST;
+    let ports = PORTS_PERF_TCP_RUST_100MB;
     bench_init("perf_tcp_throughput_rust_100mb");
 
     let mut server = start_rust_server(&ports, false).await?;

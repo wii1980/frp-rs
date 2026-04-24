@@ -9,7 +9,8 @@ use tokio::sync::Mutex;
 
 use super::common::*;
 
-const THROUGHPUT_SIZE_RUST: u64 = 100 * 1024;
+const THROUGHPUT_SIZE_RUST_SMALL: u64 = 100 * 1024;
+const THROUGHPUT_SIZE_RUST: u64 = 10 * 1024 * 1024;
 const THROUGHPUT_SIZE_GO: u64 = 10 * 1024 * 1024;
 const CONCURRENT_STREAMS: usize = 100;
 
@@ -26,9 +27,32 @@ async fn bench_perf_yamux_throughput_rust() -> anyhow::Result<()> {
 
     let result = measure_tcp_throughput(ports.proxy_port, THROUGHPUT_SIZE_RUST, 65536).await?;
 
-    print_throughput_header("Yamux Throughput: Rust 100KB (flow-control limited)");
-    print_throughput_row("Rust 100KB", &result);
+    print_throughput_header("Yamux Throughput: Rust 10MB");
+    print_throughput_row("Rust 10MB", &result);
     print_json_throughput("perf_yamux_throughput_rust", "rust", &result);
+
+    kill_child(&mut client).await;
+    kill_child(&mut server).await;
+    cleanup_config_files(&ports).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn bench_perf_yamux_small_rust() -> anyhow::Result<()> {
+    let ports = PORTS_PERF_YAMUX_RUST_SMALL;
+    bench_init("perf_yamux_small_rust");
+
+    let mut server = start_rust_server(&ports, true).await?;
+    let _echo = start_throughput_echo_server(ports.echo_port).await?;
+    let mut client = start_rust_client(&ports, "perf-yamux", true, None).await?;
+    wait_for_proxy_ready(ports.proxy_port, 15).await;
+
+    let result = measure_tcp_throughput(ports.proxy_port, THROUGHPUT_SIZE_RUST_SMALL, 65536).await?;
+
+    print_throughput_header("Yamux Small Message: Rust 100KB");
+    print_throughput_row("Rust 100KB", &result);
+    print_json_throughput("perf_yamux_small_rust", "rust", &result);
 
     kill_child(&mut client).await;
     kill_child(&mut server).await;
