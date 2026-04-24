@@ -43,3 +43,5 @@ mod perf_yamux;
 mod perf_tls;
 #[path = "bench/perf_encryption.rs"]
 mod perf_encryption;
+#[path = "bench/perf_concurrent_mixed.rs"]
+mod perf_concurrent_mixed;

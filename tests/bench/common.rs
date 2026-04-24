@@ -238,6 +238,40 @@ pub const PORTS_PERF_ENC_COMP_GO: BenchPorts = BenchPorts {
     echo_port: 25810,
 };
 
+// Mixed concurrent tests: Go server + Rust client
+pub const PORTS_PERF_CONCURRENT_GO_SRV_RUST_CLI_100: BenchPorts = BenchPorts {
+    frps_port: 23900,
+    proxy_port: 23901,
+    echo_port: 25900,
+};
+pub const PORTS_PERF_CONCURRENT_GO_SRV_RUST_CLI_500: BenchPorts = BenchPorts {
+    frps_port: 23902,
+    proxy_port: 23903,
+    echo_port: 25901,
+};
+pub const PORTS_PERF_CONCURRENT_GO_SRV_RUST_CLI_1000: BenchPorts = BenchPorts {
+    frps_port: 23904,
+    proxy_port: 23905,
+    echo_port: 25902,
+};
+
+// Mixed concurrent tests: Rust server + Go client
+pub const PORTS_PERF_CONCURRENT_RUST_SRV_GO_CLI_100: BenchPorts = BenchPorts {
+    frps_port: 23910,
+    proxy_port: 23911,
+    echo_port: 25910,
+};
+pub const PORTS_PERF_CONCURRENT_RUST_SRV_GO_CLI_500: BenchPorts = BenchPorts {
+    frps_port: 23912,
+    proxy_port: 23913,
+    echo_port: 25911,
+};
+pub const PORTS_PERF_CONCURRENT_RUST_SRV_GO_CLI_1000: BenchPorts = BenchPorts {
+    frps_port: 23914,
+    proxy_port: 23915,
+    echo_port: 25912,
+};
+
 // ---------------------------------------------------------------------------
 // Utility functions
 // ---------------------------------------------------------------------------
@@ -894,6 +928,7 @@ bindAddr = "127.0.0.1"
 bindPort = {frps_port}
 proxyBindAddr = "127.0.0.1"
 transport.tcpMux = {tcp_mux}
+transport.maxPoolCount = 200
 log.level = "warn"
 "#,
         frps_port = ports.frps_port,
@@ -909,6 +944,7 @@ bindPort = {frps_port}
 proxyBindAddr = "127.0.0.1"
 transport.tcpMux = false
 transport.tls.force = true
+transport.maxPoolCount = 200
 log.level = "warn"
 "#,
         frps_port = ports.frps_port,
