@@ -81,7 +81,7 @@ impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
     /// Panics if key or IV length is invalid for AES-256-CFB.
     pub fn new(inner: W, key: &[u8], iv: &[u8]) -> Self {
         let enc = Aes256CfbEnc::new_from_slices(key, iv).expect("invalid key/iv");
-        Self { inner, enc, crypt_buf: Vec::with_capacity(64 * 1024) }
+        Self { inner, enc, crypt_buf: Vec::with_capacity(256 * 1024) }  // 256KB encryption buffer
     }
 
     /// Create a new crypto writer from auth token.
@@ -109,7 +109,15 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CryptoWriter<W> {
 
         let pinned = std::pin::Pin::new(&mut this.inner);
         match pinned.poll_write(cx, &this.crypt_buf) {
-            std::task::Poll::Ready(Ok(n)) => std::task::Poll::Ready(Ok(n)),
+            std::task::Poll::Ready(Ok(n)) => {
+                let encrypted_len = this.crypt_buf.len();
+                if n == encrypted_len {
+                    std::task::Poll::Ready(Ok(buf.len()))
+                } else {
+                    let consumed = buf.len() / encrypted_len * n;
+                    std::task::Poll::Ready(Ok(consumed.min(buf.len())))
+                }
+            }
             other => other,
         }
     }
@@ -375,9 +383,18 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for GoCompatCryptoWriter<W> {
         this.crypt_buf.clear();
         this.crypt_buf.extend_from_slice(buf);
         this.enc.as_mut().unwrap().encrypt(&mut this.crypt_buf);
+
         let pinned = std::pin::Pin::new(&mut this.inner);
         match pinned.poll_write(cx, &this.crypt_buf) {
-            std::task::Poll::Ready(Ok(n)) => std::task::Poll::Ready(Ok(n)),
+            std::task::Poll::Ready(Ok(n)) => {
+                let encrypted_len = this.crypt_buf.len();
+                if n == encrypted_len {
+                    std::task::Poll::Ready(Ok(buf.len()))
+                } else {
+                    let consumed = buf.len() / encrypted_len * n;
+                    std::task::Poll::Ready(Ok(consumed.min(buf.len())))
+                }
+            }
             other => other,
         }
     }
