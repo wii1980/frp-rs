@@ -134,6 +134,7 @@ SUITES = {
         "bench_perf_yamux_throughput_go",
         "bench_perf_yamux_concurrent_rust",
         "bench_perf_yamux_concurrent_go",
+        "bench_perf_yamux_concurrent_throughput_rust",
     ],
     "perf-tls": [
         "bench_perf_tls_throughput_rust",

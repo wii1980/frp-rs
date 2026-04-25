@@ -182,6 +182,7 @@ def chart_throughput_comparison(metrics: dict, output_dir: Path):
         "perf_tcp_throughput_go_100mb": "TCP 100MB",
         "perf_yamux_throughput_rust": "Yamux",
         "perf_yamux_throughput_go": "Yamux",
+        "perf_yamux_concurrent_throughput_rust": "Yamux Multi",
         "perf_tls_throughput_rust": "TLS",
         "perf_tls_throughput_go": "TLS",
     }
