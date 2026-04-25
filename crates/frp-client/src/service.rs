@@ -32,11 +32,14 @@ impl Service {
         let visitor_manager = Arc::new(RwLock::new(VisitorManager::new()));
 
         let connector = if cfg.common.transport.tls.enable {
-            ConnectorFactory::create_tls(
+            let tls_cfg = &cfg.common.transport.tls;
+            let inner = &tls_cfg.inner;
+            ConnectorFactory::create_tls_with_options(
                 cfg.common.server_addr.clone(),
-                None,
-                None,
-                None,
+                if inner.cert_file.is_empty() { None } else { Some(inner.cert_file.clone()) },
+                if inner.key_file.is_empty() { None } else { Some(inner.key_file.clone()) },
+                if inner.trusted_ca_file.is_empty() { None } else { Some(inner.trusted_ca_file.clone()) },
+                tls_cfg.disable_custom_tls_first_byte,
             )
         } else {
             ConnectorFactory::create(&cfg.common.transport.protocol)
