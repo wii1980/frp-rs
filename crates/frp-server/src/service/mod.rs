@@ -56,48 +56,17 @@ impl Service {
         let key_path = if cfg.transport.tls.inner.key_file.is_empty() { None } else { Some(cfg.transport.tls.inner.key_file.as_str()) };
         let ca_path = if cfg.transport.tls.inner.trusted_ca_file.is_empty() { None } else { Some(cfg.transport.tls.inner.trusted_ca_file.as_str()) };
 
-        match frp_common::transport::tls::new_server_tls_config(cert_path, key_path, ca_path) {
+        let session_cache_capacity: Option<usize> = None;
+
+        match frp_common::transport::tls::new_server_tls_config_or_self_signed(
+            cert_path, key_path, ca_path, session_cache_capacity,
+        ) {
             Ok(server_config) => {
                 tracing::info!("TLS acceptor created for main bind port");
                 Some(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(server_config))))
             }
-            Err(_) if cfg.transport.tls.force => {
-                // tls.force=true but no cert/key configured — generate self-signed
-                match frp_common::transport::tls::new_random_self_signed_cert() {
-                    Ok((cert_der, key_der)) => {
-                        tracing::info!("using auto-generated self-signed TLS certificate");
-                        let cert = rustls::pki_types::CertificateDer::from(cert_der);
-                        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
-                            rustls::pki_types::PrivatePkcs8KeyDer::from(key_der),
-                        );
-
-                        match rustls::ServerConfig::builder()
-                            .with_no_client_auth()
-                            .with_single_cert(vec![cert], key)
-                        {
-                            Ok(mut server_config) => {
-                                // Enable TLS session resumption
-                                server_config.session_storage = rustls::server::ServerSessionMemoryCache::new(512);
-                                // Set ticketer if available (session resumption for TLS 1.2)
-                                if let Ok(ticketer) = rustls::crypto::ring::Ticketer::new() {
-                                    server_config.ticketer = ticketer;
-                                }
-                                Some(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(server_config))))
-                            }
-                            Err(e) => {
-                                tracing::error!(error = %e, "invalid self-signed cert/key");
-                                None
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, "failed to generate self-signed TLS cert");
-                        None
-                    }
-                }
-            }
             Err(e) => {
-                tracing::warn!(error = %e, "failed to create TLS config from files");
+                tracing::warn!(error = %e, "failed to create TLS config");
                 None
             }
         }

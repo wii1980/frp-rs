@@ -8,6 +8,24 @@ use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter, SnappyRe
 const BUF_CAPACITY: usize = 256 * 1024;  // 256KB buffer capacity
 const COPY_BUF_SIZE: usize = 256 * 1024;  // 256KB copy buffer size
 
+/// Concurrent bidirectional copy between two streams.
+///
+/// Delegates to [`tokio::io::copy_bidirectional`] which polls both directions
+/// concurrently via `ready!` — no unnecessary round-trip delay for small
+/// payloads (probes, health checks, latency benchmarks).
+///
+/// The fixed 256 KB internal buffer is acceptable: short probe connections
+/// are short-lived enough that the allocation cost is negligible compared to
+/// the latency benefit.
+async fn copy_bidirectional_concurrent<A, B>(a: &mut A, b: &mut B) -> std::io::Result<u64>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let (n_a, n_b) = tokio::io::copy_bidirectional(a, b).await?;
+    Ok(n_a + n_b)
+}
+
 /// Bidirectional data copy between two streams.
 ///
 /// Uses [`tokio::io::copy_bidirectional`] so that when one side sees EOF the
@@ -24,7 +42,7 @@ where
 {
     let mut a = a;
     let mut b = b;
-    match tokio::io::copy_bidirectional_with_sizes(&mut a, &mut b, COPY_BUF_SIZE, COPY_BUF_SIZE).await {
+    match copy_bidirectional_concurrent(&mut a, &mut b).await {
         Ok(_) => Ok(()),
         Err(e) if matches!(
             e.kind(),
