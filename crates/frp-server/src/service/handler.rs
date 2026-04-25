@@ -617,7 +617,7 @@ where
         login.clone(),
         msg_tx.clone(),
     );
-    control.run_id = run_id.clone();
+    control.run_id.clone_from(&run_id);
 
     cm.add(control);
     cm.prefetch_pool(&run_id);

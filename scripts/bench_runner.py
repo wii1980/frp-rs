@@ -15,6 +15,7 @@ Usage:
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -159,10 +160,37 @@ class BenchConfig:
     output: Optional[str] = None
     timeout: int = 600
     parallel: int = 1
+    runs: int = 3
     nocapture: bool = False
     dry_run: bool = False
     build_only: bool = False
     charts: bool = False
+
+
+@dataclass
+class AggMetrics:
+    """Aggregated statistics for a single metric across multiple runs."""
+    values: list[float] = field(default_factory=list)
+    mean: float = 0.0
+    min: float = 0.0
+    max: float = 0.0
+    stddev: float = 0.0
+
+    @staticmethod
+    def compute(values: list[float]) -> "AggMetrics":
+        n = len(values)
+        if n == 0:
+            return AggMetrics()
+        mean = sum(values) / n
+        variance = sum((v - mean) ** 2 for v in values) / n
+        stddev = math.sqrt(variance)
+        return AggMetrics(
+            values=values,
+            mean=mean,
+            min=min(values),
+            max=max(values),
+            stddev=stddev,
+        )
 
 
 @dataclass
@@ -172,6 +200,36 @@ class BenchResult:
     duration: float = 0.0
     json_data: list = field(default_factory=list)
     output: str = ""
+    iterations: list["BenchResult"] = field(default_factory=list)
+    agg_metrics: dict[str, AggMetrics] = field(default_factory=dict)
+
+    @staticmethod
+    def aggregate(name: str, results: list["BenchResult"]) -> "BenchResult":
+        """Aggregate multiple per-iteration results into a single summary."""
+        passed_count = sum(1 for r in results if r.passed)
+        # Extract all metrics from json_data across iterations and aggregate
+        all_metric_values: dict[str, list[float]] = {}
+        for r in results:
+            for item in r.json_data:
+                for key in [
+                    "throughput_mbps", "rate_per_sec", "connections_per_sec",
+                    "mean_us", "latency_ms", "packet_loss_percent",
+                ]:
+                    if key in item:
+                        all_metric_values.setdefault(key, []).append(float(item[key]))
+
+        agg_metrics = {}
+        for key, values in all_metric_values.items():
+            agg_metrics[key] = AggMetrics.compute(values)
+
+        return BenchResult(
+            name=name,
+            passed=passed_count > 0,
+            duration=sum(r.duration for r in results),
+            json_data=[r.json_data[0] for r in results if r.json_data],  # first json per iteration
+            iterations=results,
+            agg_metrics=agg_metrics,
+        )
 
 
 class BenchRunner:
@@ -288,6 +346,7 @@ class BenchRunner:
         print(f"  Suite: {self.config.suite or 'all'}")
         print(f"  Skip Go: {self.config.no_go}")
         print(f"  Parallel: {self.config.parallel}")
+        print(f"  Runs per test: {self.config.runs}")
         print("=" * 60)
 
         if self.config.dry_run:
@@ -298,8 +357,17 @@ class BenchRunner:
 
         start_time = time.time()
         for test_name in tests:
-            result = self.run_single(test_name)
-            self.results.append(result)
+            if self.config.runs > 1:
+                iterations: list[BenchResult] = []
+                for run_idx in range(1, self.config.runs + 1):
+                    print(f"\n  --- Run {run_idx}/{self.config.runs} ---")
+                    result = self.run_single(test_name)
+                    iterations.append(result)
+                result = BenchResult.aggregate(test_name, iterations)
+                self.results.append(result)
+            else:
+                result = self.run_single(test_name)
+                self.results.append(result)
         total_elapsed = time.time() - start_time
 
         self.print_summary(total_elapsed)
@@ -324,7 +392,21 @@ class BenchRunner:
         all_json = []
         for r in self.results:
             status = "PASS" if r.passed else "FAIL"
-            print(f"  [{status}] {r.name:.<50} {r.duration:.1f}s")
+            if r.agg_metrics:
+                metric_strs = []
+                for key in ["throughput_mbps", "rate_per_sec", "connections_per_sec",
+                            "mean_us", "latency_ms", "packet_loss_percent"]:
+                    am = r.agg_metrics.get(key)
+                    if am is not None and len(am.values) > 1:
+                        metric_strs.append(f"{key}={am.mean:.2f}±{am.stddev:.2f}")
+                    elif am is not None:
+                        metric_strs.append(f"{key}={am.mean:.2f}")
+                if metric_strs:
+                    print(f"  [{status}] {r.name:.<50} {', '.join(metric_strs)}")
+                else:
+                    print(f"  [{status}] {r.name:.<50} {r.duration:.1f}s  ({len(r.iterations or [])} runs)")
+            else:
+                print(f"  [{status}] {r.name:.<50} {r.duration:.1f}s")
             all_json.extend(r.json_data)
 
         print(f"{'='*60}")
@@ -342,6 +424,9 @@ class BenchRunner:
                     rust_results.setdefault(bench, []).append(item)
                 elif impl == "go":
                     go_results.setdefault(bench, []).append(item)
+
+            # Metrics where lower values are better
+            LOWER_IS_BETTER = {"mean_us", "latency_ms", "packet_loss_percent"}
 
             def primary_metric(data_list):
                 merged = {}
@@ -376,7 +461,10 @@ class BenchRunner:
                     if g_val > 0:
                         delta = (r_val - g_val) / g_val * 100
                         sign = "+" if delta >= 0 else ""
-                        print(f"  {bench + ' ' + unit_hint:.<50} Rust: {r_val:>10.2f}  Go: {g_val:>10.2f}  ({sign}{delta:.1f}%)")
+                        lower_better = r_unit in LOWER_IS_BETTER
+                        rust_wins = (delta < 0) == lower_better
+                        better_sign = "↑" if rust_wins else "↓"
+                        print(f"  {bench + ' ' + unit_hint:.<50} Rust: {r_val:>10.2f}  Go: {g_val:>10.2f}  ({sign}{delta:.1f}%) {better_sign}")
                     else:
                         print(f"  {bench + ' ' + unit_hint:.<50} Rust: {r_val:>10.2f}  Go: {g_val:>10.2f}")
                 elif rd:
@@ -401,12 +489,32 @@ class BenchRunner:
         }
 
         for r in self.results:
-            entry = {
+            entry: dict = {
                 "name": r.name,
                 "passed": r.passed,
                 "duration": r.duration,
                 "metrics": r.json_data,
             }
+            if r.iterations:
+                entry["iterations"] = [
+                    {
+                        "passed": it.passed,
+                        "duration": it.duration,
+                        "metrics": it.json_data,
+                    }
+                    for it in r.iterations
+                ]
+            if r.agg_metrics:
+                entry["aggregate_metrics"] = {
+                    key: {
+                        "mean": am.mean,
+                        "min": am.min,
+                        "max": am.max,
+                        "stddev": am.stddev,
+                        "values": am.values,
+                    }
+                    for key, am in r.agg_metrics.items()
+                }
             output["results"].append(entry)
 
         output_path = Path(self.config.output)
@@ -448,6 +556,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Show tests without running")
     parser.add_argument("--build-only", action="store_true", help="Only build binaries")
     parser.add_argument("--list-suites", action="store_true", help="List available suites")
+    parser.add_argument("--runs", "-r", type=int, default=3, help="Number of iterations per test (default: 3)")
     parser.add_argument("--charts", action="store_true", help="Generate charts after running (requires --output)")
 
     args = parser.parse_args()
@@ -465,6 +574,7 @@ def main():
         output=output_file,
         timeout=args.timeout,
         parallel=args.parallel,
+        runs=args.runs,
         nocapture=args.nocapture,
         dry_run=args.dry_run,
         build_only=args.build_only,
