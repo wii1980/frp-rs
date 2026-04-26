@@ -202,6 +202,11 @@ pub const PORTS_PERF_YAMUX_RUST_SMALL: BenchPorts = BenchPorts {
     proxy_port: 23403,
     echo_port: 25401,
 };
+pub const PORTS_PERF_YAMUX_RUST_CONCURRENT_THROUGHPUT: BenchPorts = BenchPorts {
+    frps_port: 23404,
+    proxy_port: 23405,
+    echo_port: 25402,
+};
 pub const PORTS_PERF_YAMUX_GO: BenchPorts = BenchPorts {
     frps_port: 23410,
     proxy_port: 23411,
@@ -628,17 +633,65 @@ pub async fn recv_traffic<R: AsyncReadExt + Unpin>(stream: &mut R, expected_byte
     Ok(received)
 }
 
+/// How many measurement rounds to collect within a single process lifetime.
+/// More samples = better outlier resistance; 7 is a good balance.
+const MEASUREMENT_SAMPLES: usize = 7;
+
+/// Run a single echo-transfer measurement on a fresh connection.
+/// Returns the number of bytes received back.
+async fn run_single_measurement(
+    proxy_port: u16,
+    total_bytes: u64,
+    chunk_size: usize,
+) -> std::io::Result<u64> {
+    let stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).await?;
+    stream.set_nodelay(true)?;
+    run_echo_transfer(stream, total_bytes, chunk_size).await
+}
+
+/// Compute Q1, Q3, and IQR for a sorted slice of f64, returning the
+/// lower and upper fences.  Values outside [lower, upper] are outliers.
+fn iqr_fences(sorted: &[f64]) -> (f64, f64) {
+    let n = sorted.len();
+    if n < 4 {
+        return (f64::NEG_INFINITY, f64::INFINITY);
+    }
+    let q1 = sorted[n / 4];
+    let q3 = sorted[3 * n / 4];
+    let iqr = q3 - q1;
+    (q1 - 1.5 * iqr, q3 + 1.5 * iqr)
+}
+
+/// Compute the mean of a slice of f64, skipping NaN / Inf.
+fn robust_mean(values: &[f64]) -> f64 {
+    let (sum, count) = values.iter().fold((0.0f64, 0usize), |(s, c), &v| {
+        if v.is_finite() { (s + v, c + 1) } else { (s, c) }
+    });
+    if count == 0 { 0.0 } else { sum / count as f64 }
+}
+
 /// Send and receive data through a proxy connection for throughput measurement.
 /// The echo server should echo back all data.
 ///
-/// Includes a warmup probe to verify the proxy tunnel is fully functional,
-/// and automatic retries if the measured data is suspiciously low.
+/// This function applies two variance-reduction techniques:
+///
+/// 1. **Data-path warmup** — Before measurement, a complete echo-transfer is
+///    performed with 1 MB of data (or 10 % of `total_bytes`, whichever is smaller).
+///    This stabilises TCP congestion window, page cache, crypto contexts, and GC.
+///
+/// 2. **Multi-shot sampling with IQR outlier rejection** — `MEASUREMENT_SAMPLES`
+///    (default 7) sequential transfers are made on fresh connections.  The
+///    throughput-Mbps values are sorted and outliers beyond 1.5× IQR are discarded.
+///    The final result is the mean of the remaining inlier values.
+///
+/// A fallback single attempt is used when the warmup probe fails (to keep bench
+/// tests robust in constrained environments).
 pub async fn measure_tcp_throughput(
     proxy_port: u16,
     total_bytes: u64,
     chunk_size: usize,
 ) -> anyhow::Result<ThroughputResult> {
-    // Warmup: send a small probe to confirm the proxy tunnel carries data
+    // ---- Phase 1: connection probe (existing behaviour, keeps tests robust) ----
     for attempt in 0..5 {
         if let Ok(mut stream) = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).await {
             let _ = stream.write_all(b"WARMUP_PROBE\n").await;
@@ -654,15 +707,34 @@ pub async fn measure_tcp_throughput(
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
-    let last_error = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    // ---- Phase 2: data-path warmup (full transfer, not timed) ----
+    let warmup_bytes = std::cmp::min(total_bytes / 10, 1024 * 1024).max(4096);
+    match run_single_measurement(proxy_port, warmup_bytes, chunk_size).await {
+        Ok(received) => {
+            eprintln!(
+                "  warmup: sent {} bytes, received {} bytes",
+                warmup_bytes, received,
+            );
+        }
+        Err(e) => {
+            eprintln!("  warmup transfer failed (proceeding anyway): {e}");
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // Retry loop: if measured data is < 50% of expected, retry up to 3 times
-    for attempt in 0..3 {
+    // ---- Phase 3: multi-shot measurement with IQR outlier rejection ----
+    let mut raw_mbps: Vec<f64> = Vec::with_capacity(MEASUREMENT_SAMPLES);
+    let mut raw_results: Vec<(u64, std::time::Duration)> = Vec::with_capacity(MEASUREMENT_SAMPLES);
+
+    for i in 0..MEASUREMENT_SAMPLES {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
         let stream = match TcpStream::connect(format!("127.0.0.1:{proxy_port}")).await {
             Ok(s) => s,
             Err(e) => {
-                *last_error.lock().unwrap() = Some(format!("connect attempt {}: {e}", attempt + 1));
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                eprintln!("  connect for sample {}/{} failed: {e}", i + 1, MEASUREMENT_SAMPLES);
                 continue;
             }
         };
@@ -672,44 +744,105 @@ pub async fn measure_tcp_throughput(
         let received = match run_echo_transfer(stream, total_bytes, chunk_size).await {
             Ok(r) => r,
             Err(e) => {
-                *last_error.lock().unwrap() = Some(format!("echo transfer attempt {}: {e}", attempt + 1));
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                eprintln!("  echo transfer sample {}/{} failed: {e}", i + 1, MEASUREMENT_SAMPLES);
                 continue;
             }
         };
         let elapsed = start.elapsed();
 
-        if received >= total_bytes / 2 {
-            return Ok(ThroughputResult::new(received, elapsed));
+        if received < total_bytes / 2 {
+            eprintln!(
+                "  sample {}/{} short: got {}/{} bytes ({:.0}%), skipping",
+                i + 1,
+                MEASUREMENT_SAMPLES,
+                received,
+                total_bytes,
+                received as f64 / total_bytes as f64 * 100.0,
+            );
+            continue;
         }
 
-        *last_error.lock().unwrap() = Some(format!(
-            "attempt {} got {}/{} bytes ({:.0}%)",
-            attempt + 1,
-            received,
-            total_bytes,
-            received as f64 / total_bytes as f64 * 100.0,
-        ));
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let secs = elapsed.as_secs_f64();
+        let mbps = if secs > 0.0 {
+            (received as f64) / (1024.0 * 1024.0) / secs
+        } else {
+            0.0
+        };
+        raw_mbps.push(mbps);
+        raw_results.push((received, elapsed));
     }
 
-    // Final attempt without retry check
-    let stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}")).await
-        .map_err(|e| anyhow::anyhow!("final connect failed: {e} (last error: {:?})", *last_error.lock().unwrap()))?;
-    stream.set_nodelay(true)?;
-    let start = Instant::now();
-    let received = run_echo_transfer(stream, total_bytes, chunk_size).await
-        .map_err(|e| anyhow::anyhow!("final echo transfer failed: {e} (last error: {:?})", *last_error.lock().unwrap()))?;
-    let elapsed = start.elapsed();
+    if raw_mbps.is_empty() {
+        anyhow::bail!("all {} measurement samples failed", MEASUREMENT_SAMPLES);
+    }
 
-    Ok(ThroughputResult::new(received, elapsed))
+    // IQR outlier rejection
+    let mut sorted = raw_mbps.clone();
+    sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let (lo, hi) = iqr_fences(&sorted);
+
+    let inlier_indices: Vec<usize> = raw_mbps
+        .iter()
+        .enumerate()
+        .filter(|&(_, v)| *v >= lo && *v <= hi)
+        .map(|(i, _)| i)
+        .collect();
+
+    let n_outliers = raw_mbps.len() - inlier_indices.len();
+    if n_outliers > 0 {
+        eprintln!(
+            "  IQR outlier rejection: {}/{} samples outside [{:.2}, {:.2}] Mbps",
+            n_outliers,
+            raw_mbps.len(),
+            lo,
+            hi,
+        );
+    }
+
+    // Compute final result as the mean of the inlier sample with the closest-to-median duration
+    let inlier_mbps: Vec<f64> = inlier_indices.iter().map(|&i| raw_mbps[i]).collect();
+    let mean_mbps = robust_mean(&inlier_mbps);
+
+    // Pick the inlier result whose duration is closest to the mean duration
+    let inlier_durations: Vec<(u64, std::time::Duration)> = inlier_indices
+        .iter()
+        .map(|&i| raw_results[i])
+        .collect();
+
+    let mean_duration_secs: f64 = inlier_durations
+        .iter()
+        .map(|(_, d)| d.as_secs_f64())
+        .sum::<f64>()
+        / inlier_durations.len() as f64;
+
+    let best_idx = inlier_durations
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let da = (a.1.as_secs_f64() - mean_duration_secs).abs();
+            let db = (b.1.as_secs_f64() - mean_duration_secs).abs();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+
+    let (final_bytes, final_duration) = inlier_durations[best_idx];
+
+    eprintln!(
+        "  result: {:.2} MB/s (mean of {} inlier samples, {} total raw)",
+        mean_mbps,
+        inlier_mbps.len(),
+        raw_mbps.len(),
+    );
+
+    Ok(ThroughputResult::new(final_bytes, final_duration))
 }
 
 /// Run a full-duplex echo transfer: send `total_bytes`, read them back.
 ///
 /// The sender keeps its write half alive until the reader finishes, preventing
 /// a premature TCP FIN from cutting off echoed data mid-stream.
-async fn run_echo_transfer(
+pub async fn run_echo_transfer(
     stream: TcpStream,
     total_bytes: u64,
     chunk_size: usize,

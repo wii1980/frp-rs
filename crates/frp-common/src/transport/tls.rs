@@ -3,12 +3,29 @@ use tokio_rustls::rustls;
 
 /// Generate a server TLS config from cert/key files, optionally with CA for mutual TLS.
 ///
+/// `session_cache_capacity` controls the server session cache size (default 512 when `None`).
+///
 /// # Errors
 /// Returns error string if cert/key/CA files cannot be read or parsed.
 pub fn new_server_tls_config(
     cert_path: Option<&str>,
     key_path: Option<&str>,
     ca_path: Option<&str>,
+) -> Result<rustls::ServerConfig, String> {
+    new_server_tls_config_with_cache(cert_path, key_path, ca_path, None)
+}
+
+/// Like [`new_server_tls_config`] but with configurable session cache capacity.
+///
+/// `session_cache_capacity`: `None` for default (512), `Some(n)` for a custom size.
+///
+/// # Errors
+/// Returns error string if cert/key/CA files cannot be read or parsed.
+pub fn new_server_tls_config_with_cache(
+    cert_path: Option<&str>,
+    key_path: Option<&str>,
+    ca_path: Option<&str>,
+    session_cache_capacity: Option<usize>,
 ) -> Result<rustls::ServerConfig, String> {
     let certs = load_certs(cert_path)?;
     let key = load_key(key_path)?;
@@ -30,9 +47,12 @@ pub fn new_server_tls_config(
         .with_single_cert(certs, key)
         .map_err(|e| e.to_string())?;
 
-    config.session_storage = rustls::server::ServerSessionMemoryCache::new(512);
-    config.ticketer = rustls::crypto::ring::Ticketer::new()
-        .map_err(|e| format!("ticketer: {e}"))?;
+    let capacity = session_cache_capacity.unwrap_or(512);
+    config.session_storage = rustls::server::ServerSessionMemoryCache::new(capacity);
+
+    if let Ok(ticketer) = rustls::crypto::ring::Ticketer::new() {
+        config.ticketer = ticketer;
+    }
 
     Ok(config)
 }
@@ -123,6 +143,62 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
             rustls::SignatureScheme::ED25519,
         ]
     }
+}
+
+/// Build a server TLS config from cert/key/CA files, falling back to a random
+/// self-signed certificate if no cert/key are provided.
+///
+/// This is the unified entry-point that both the file-based and self-signed
+/// paths use, eliminating the duplicated inline builder logic in the server.
+///
+/// # Errors
+/// Returns error string if cert/key/CA files cannot be read, or if the
+/// self-signed certificate generation fails when no files are given.
+pub fn new_server_tls_config_or_self_signed(
+    cert_path: Option<&str>,
+    key_path: Option<&str>,
+    ca_path: Option<&str>,
+    session_cache_capacity: Option<usize>,
+) -> Result<rustls::ServerConfig, String> {
+    let (certs, key, client_verifier) = if let (Some(cp), Some(kp)) = (cert_path, key_path) {
+        let certs = load_certs(Some(cp))?;
+        let key = load_key(Some(kp))?;
+        let client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> = if ca_path.is_some() {
+            let mut root_store = rustls::RootCertStore::empty();
+            for cert in load_certs(ca_path)? {
+                root_store.add(cert).map_err(|e| e.to_string())?;
+            }
+            rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
+                .build()
+                .map_err(|e| e.to_string())?
+        } else {
+            Arc::new(rustls::server::NoClientAuth)
+        };
+        (certs, key, client_verifier)
+    } else {
+        // No cert/key — generate self-signed
+        let (cert_der, key_der_inner) = new_random_self_signed_cert()?;
+        let cert = rustls::pki_types::CertificateDer::from(cert_der);
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key_der_inner),
+        );
+        let client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> = Arc::new(rustls::server::NoClientAuth);
+        (vec![cert], key, client_verifier)
+    };
+
+    let mut config = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(certs, key)
+        .map_err(|e| e.to_string())?;
+
+    let capacity = session_cache_capacity.unwrap_or(512);
+    config.session_storage = rustls::server::ServerSessionMemoryCache::new(capacity);
+
+    if let Ok(ticketer) = rustls::crypto::ring::Ticketer::new() {
+        config.ticketer = ticketer;
+    }
+
+    Ok(config)
 }
 
 /// Generate a random self-signed TLS certificate (DER-encoded cert + key).

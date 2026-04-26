@@ -123,17 +123,27 @@ def extract_metrics(data: dict) -> dict:
     return metrics
 
 
-def _annotate_bars(ax, bars):
+def _annotate_bars(ax, bars, fmt=".1f", fontsize=7.5, y_offset=4, unit=""):
+    used_positions = []
     for bar in bars:
         h = bar.get_height()
-        if h > 0:
-            ax.annotate(f'{h:.1f}',
-                        xy=(bar.get_x() + bar.get_width() / 2, h),
-                        xytext=(0, 3), textcoords="offset points",
-                        ha='center', va='bottom', fontsize=8)
+        if h <= 0:
+            continue
+        xc = bar.get_x() + bar.get_width() / 2
+        val_str = f'{h:{fmt}}{unit}'
+        # Check if this position overlaps with a previous annotation
+        final_y = h
+        for prev_x, prev_h in used_positions:
+            if abs(prev_x - xc) < bar.get_width() * 1.2 and abs(prev_h - h) < h * 0.15:
+                final_y = h + h * 0.08
+        used_positions.append((xc, h))
+        ax.annotate(val_str, xy=(xc, final_y),
+                    xytext=(0, y_offset), textcoords="offset points",
+                    ha='center', va='bottom', fontsize=fontsize,
+                    bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.7))
 
 
-def _draw_grouped_bars(ax, labels, rust_vals, go_vals, title, ylabel="Throughput (MB/s)"):
+def _draw_grouped_bars(ax, labels, rust_vals, go_vals, title, ylabel="Throughput (MB/s)", unit=""):
     x = np.arange(len(labels))
     has_go = any(v > 0 for v in go_vals)
 
@@ -143,14 +153,14 @@ def _draw_grouped_bars(ax, labels, rust_vals, go_vals, title, ylabel="Throughput
                         label=STYLE["rust_label"], edgecolor="white", linewidth=0.5)
         bars_g = ax.bar(x + width / 2, go_vals, width, color=STYLE["go_color"],
                         label=STYLE["go_label"], edgecolor="white", linewidth=0.5)
-        _annotate_bars(ax, bars_r)
-        _annotate_bars(ax, bars_g)
+        _annotate_bars(ax, bars_r, unit=unit)
+        _annotate_bars(ax, bars_g, unit=unit)
         ax.set_title(f"{title}: Rust vs Go")
         ax.legend(loc="upper right")
     else:
         bars_r = ax.bar(x, rust_vals, 0.5, color=STYLE["rust_color"],
                         label=STYLE["rust_label"], edgecolor="white", linewidth=0.5)
-        _annotate_bars(ax, bars_r)
+        _annotate_bars(ax, bars_r, unit=unit)
         ax.set_title(title)
         ax.legend(loc="upper right")
 
@@ -172,6 +182,7 @@ def chart_throughput_comparison(metrics: dict, output_dir: Path):
         "perf_tcp_throughput_go_100mb": "TCP 100MB",
         "perf_yamux_throughput_rust": "Yamux",
         "perf_yamux_throughput_go": "Yamux",
+        "perf_yamux_concurrent_throughput_rust": "Yamux Multi",
         "perf_tls_throughput_rust": "TLS",
         "perf_tls_throughput_go": "TLS",
     }
@@ -239,11 +250,21 @@ def chart_concurrent_scaling(metrics: dict, output_dir: Path):
         ax.plot(ns_r, [rust_data[n] for n in ns_r], "o-",
                 color=STYLE["rust_color"], label=STYLE["rust_label"],
                 linewidth=2, markersize=8)
+        for n in ns_r:
+            ax.annotate(f'{rust_data[n]:.0f}', (n, rust_data[n]),
+                        textcoords="offset points", xytext=(0, 12),
+                        ha='center', va='bottom', fontsize=7.5,
+                        bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.7))
     if has_go:
         ns_g = sorted(go_data.keys())
         ax.plot(ns_g, [go_data[n] for n in ns_g], "s-",
                 color=STYLE["go_color"], label=STYLE["go_label"],
                 linewidth=2, markersize=8)
+        for n in ns_g:
+            ax.annotate(f'{go_data[n]:.0f}', (n, go_data[n]),
+                        textcoords="offset points", xytext=(0, 12),
+                        ha='center', va='bottom', fontsize=7.5,
+                        bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.7))
 
     ax.set_xlabel("Concurrent Connections")
     ax.set_ylabel("Connection Rate (conn/s)")
@@ -295,13 +316,16 @@ def chart_latency_comparison(metrics: dict, output_dir: Path):
 
         if has_go:
             width = 0.35
-            ax.bar(x - width / 2, rust_vals, width, color=STYLE["rust_color"],
-                   label=STYLE["rust_label"], edgecolor="white", linewidth=0.5)
-            ax.bar(x + width / 2, go_vals, width, color=STYLE["go_color"],
-                   label=STYLE["go_label"], edgecolor="white", linewidth=0.5)
+            bars_r = ax.bar(x - width / 2, rust_vals, width, color=STYLE["rust_color"],
+                            label=STYLE["rust_label"], edgecolor="white", linewidth=0.5)
+            bars_g = ax.bar(x + width / 2, go_vals, width, color=STYLE["go_color"],
+                            label=STYLE["go_label"], edgecolor="white", linewidth=0.5)
+            _annotate_bars(ax, bars_r, fmt=".2f", fontsize=7)
+            _annotate_bars(ax, bars_g, fmt=".2f", fontsize=7)
         else:
-            ax.bar(x, rust_vals, 0.5, color=STYLE["rust_color"],
-                   label=STYLE["rust_label"], edgecolor="white", linewidth=0.5)
+            bars_r = ax.bar(x, rust_vals, 0.5, color=STYLE["rust_color"],
+                            label=STYLE["rust_label"], edgecolor="white", linewidth=0.5)
+            _annotate_bars(ax, bars_r, fmt=".2f", fontsize=7)
 
         ax.set_xticks(x)
         ax.set_xticklabels(["p50", "p95", "p99"])
@@ -396,6 +420,50 @@ def _normalize_group_key(bench: str) -> str:
             .strip())
 
 
+def _add_rust_advantage_arrow(ax, xy, win_text, loss_text, rust_wins, fontsize=7):
+    """Add an arrow annotation showing whether Rust outperforms Go.
+    
+    Shows e.g. '✓ Rust +23%' when Rust wins, or '✗ Go +23%' when Go wins.
+    """
+    if rust_wins:
+        label = f"Rust +{win_text}  <--"
+        color = STYLE["rust_color"]
+    else:
+        label = f"Go +{loss_text}  <--"
+        color = STYLE["go_color"]
+    ax.annotate(
+        label, xy=xy, xytext=(40, 15),
+        textcoords="offset points", ha="left", va="bottom",
+        fontsize=fontsize, color=color, fontweight="bold",
+        arrowprops=dict(arrowstyle="->", color=color, lw=1.5, shrinkA=2, shrinkB=2),
+        bbox=dict(boxstyle="round,pad=0.2", fc="white", ec=color, alpha=0.85, lw=0.8),
+    )
+
+
+def _add_throughput_arrows(ax, labels, rust_vals, go_vals):
+    """Add arrows to throughput bars indicating Rust vs Go advantage (higher = better)."""
+    for i, (label, rv, gv) in enumerate(zip(labels, rust_vals, go_vals)):
+        if rv > 0 and gv > 0 and abs(rv - gv) / max(rv, gv) > 0.05:
+            rust_wins = rv > gv
+            pct = abs(rv - gv) / min(rv, gv) * 100
+            if rust_wins:
+                _add_rust_advantage_arrow(ax, (i - 0.175, rv), f"+{pct:.0f}%", f"+{pct:.0f}%", True)
+            else:
+                _add_rust_advantage_arrow(ax, (i + 0.175, gv), f"+{pct:.0f}%", f"+{pct:.0f}%", False)
+
+
+def _add_latency_arrows(ax, labels, rust_vals, go_vals):
+    """Add arrows to latency bars indicating Rust advantage (lower = better)."""
+    for i, (rv, gv) in enumerate(zip(rust_vals, go_vals)):
+        if rv > 0 and gv > 0 and abs(rv - gv) / max(rv, gv) > 0.05:
+            rust_wins = rv < gv
+            pct = abs(rv - gv) / min(rv, gv) * 100
+            if rust_wins:
+                _add_rust_advantage_arrow(ax, (i - 0.175, rv), f"-{pct:.0f}%", f"+{pct:.0f}%", True)
+            else:
+                _add_rust_advantage_arrow(ax, (i + 0.175, gv), f"+{pct:.0f}%", f"-{pct:.0f}%", False)
+
+
 def chart_summary_dashboard(metrics: dict, output_dir: Path):
     go_present = has_go_data(metrics)
 
@@ -419,15 +487,19 @@ def chart_summary_dashboard(metrics: dict, output_dir: Path):
         x = np.arange(len(labels))
         if go_present:
             width = 0.35
-            ax1.bar(x - width / 2, rust_vals, width, color=STYLE["rust_color"], label="Rust")
-            ax1.bar(x + width / 2, go_vals, width, color=STYLE["go_color"], label="Go")
+            bars_r = ax1.bar(x - width / 2, rust_vals, width, color=STYLE["rust_color"], label="Rust")
+            bars_g = ax1.bar(x + width / 2, go_vals, width, color=STYLE["go_color"], label="Go")
+            _annotate_bars(ax1, bars_r, fontsize=6.5, unit=" MB/s")
+            _annotate_bars(ax1, bars_g, fontsize=6.5, unit=" MB/s")
+            _add_throughput_arrows(ax1, labels, rust_vals, go_vals)
         else:
-            ax1.bar(x, rust_vals, 0.5, color=STYLE["rust_color"], label="Rust")
+            bars_r = ax1.bar(x, rust_vals, 0.5, color=STYLE["rust_color"], label="Rust")
+            _annotate_bars(ax1, bars_r, fontsize=6.5, unit=" MB/s")
 
         ax1.set_xticks(x)
         ax1.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
         ax1.set_ylabel("MB/s")
-        ax1.set_title("Throughput")
+        ax1.set_title("Throughput (higher is better)")
         ax1.legend(fontsize=8)
 
     # Panel 2: Connection Scaling
@@ -444,15 +516,40 @@ def chart_summary_dashboard(metrics: dict, output_dir: Path):
                         rust_data[n] = rate
                     else:
                         go_data[n] = rate
-        if rust_data:
-            ns = sorted(rust_data.keys())
-            ax2.plot(ns, [rust_data[n] for n in ns], "o-", color=STYLE["rust_color"], label="Rust", linewidth=2)
-        if go_data:
-            ns = sorted(go_data.keys())
-            ax2.plot(ns, [go_data[n] for n in ns], "s-", color=STYLE["go_color"], label="Go", linewidth=2)
+        if rust_data or go_data:
+            all_ns = sorted(set(list(rust_data.keys()) + list(go_data.keys())))
+            if rust_data:
+                ns = sorted(rust_data.keys())
+                ax2.plot(ns, [rust_data[n] for n in ns], "o-", color=STYLE["rust_color"], label="Rust", linewidth=2)
+                for n in ns:
+                    ax2.annotate(f'{rust_data[n]:.0f} conn/s', (n, rust_data[n]),
+                                textcoords="offset points", xytext=(0, 10),
+                                ha='center', va='bottom', fontsize=6.5,
+                                bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.7))
+            if go_data:
+                ns = sorted(go_data.keys())
+                ax2.plot(ns, [go_data[n] for n in ns], "s-", color=STYLE["go_color"], label="Go", linewidth=2)
+                for n in ns:
+                    ax2.annotate(f'{go_data[n]:.0f} conn/s', (n, go_data[n]),
+                                textcoords="offset points", xytext=(0, 10),
+                                ha='center', va='bottom', fontsize=6.5,
+                                bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.7))
+            # Arrow annotations for best concurrent performance point (higher = better)
+            if go_present and rust_data and go_data:
+                best_rust_n = max(rust_data, key=rust_data.get)
+                best_go_n = max(go_data, key=go_data.get)
+                best_rust_rate = rust_data[best_rust_n]
+                best_go_rate = go_data[best_go_n]
+                if best_rust_rate > 0 and best_go_rate > 0 and abs(best_rust_rate - best_go_rate) / max(best_rust_rate, best_go_rate) > 0.05:
+                    rust_wins = best_rust_rate > best_go_rate
+                    pct = abs(best_rust_rate - best_go_rate) / min(best_rust_rate, best_go_rate) * 100
+                    if rust_wins:
+                        _add_rust_advantage_arrow(ax2, (best_rust_n, best_rust_rate), f"+{pct:.0f}%", f"+{pct:.0f}%", True, fontsize=6.5)
+                    else:
+                        _add_rust_advantage_arrow(ax2, (best_go_n, best_go_rate), f"+{pct:.0f}%", f"+{pct:.0f}%", False, fontsize=6.5)
         ax2.set_xlabel("Connections")
         ax2.set_ylabel("conn/s")
-        ax2.set_title("Connection Scaling")
+        ax2.set_title("Connection Scaling (higher is better)")
         ax2.legend(fontsize=8)
         ax2.set_xscale("log")
         ax2.set_yscale("log")
@@ -480,14 +577,18 @@ def chart_summary_dashboard(metrics: dict, output_dir: Path):
         x = np.arange(len(labels))
         if go_present:
             width = 0.35
-            ax3.bar(x - width / 2, rust_p50, width, color=STYLE["rust_color"], label="Rust")
-            ax3.bar(x + width / 2, go_p50, width, color=STYLE["go_color"], label="Go")
+            bars_r = ax3.bar(x - width / 2, rust_p50, width, color=STYLE["rust_color"], label="Rust")
+            bars_g = ax3.bar(x + width / 2, go_p50, width, color=STYLE["go_color"], label="Go")
+            _annotate_bars(ax3, bars_r, fmt=".2f", fontsize=6.5, unit=" ms")
+            _annotate_bars(ax3, bars_g, fmt=".2f", fontsize=6.5, unit=" ms")
+            _add_latency_arrows(ax3, labels, rust_p50, go_p50)
         else:
-            ax3.bar(x, rust_p50, 0.5, color=STYLE["rust_color"], label="Rust")
+            bars_r = ax3.bar(x, rust_p50, 0.5, color=STYLE["rust_color"], label="Rust")
+            _annotate_bars(ax3, bars_r, fmt=".2f", fontsize=6.5, unit=" ms")
         ax3.set_xticks(x)
         ax3.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
         ax3.set_ylabel("ms")
-        ax3.set_title("Latency (p50)")
+        ax3.set_title("Latency p50 (lower is better)")
         ax3.legend(fontsize=8)
 
     # Panel 4: Summary table
@@ -503,13 +604,17 @@ def chart_summary_dashboard(metrics: dict, output_dir: Path):
         for impl, mbps in impls.items():
             grouped_table[base][impl] = mbps
 
-    col_labels = ["Benchmark", "Rust", "Go", "Delta"] if go_present else ["Benchmark", "Rust (MB/s)"]
+    col_labels = ["Benchmark", "Rust\n(MB/s)", "Go\n(MB/s)", "Delta"] if go_present else ["Benchmark", "Rust (MB/s)"]
     for base, vals in sorted(grouped_table.items()):
         rust_v = vals.get("rust", 0)
         go_v = vals.get("go", 0)
         if go_present:
             delta = ((rust_v - go_v) / go_v * 100) if go_v > 0 else 0
-            table_data.append([base, f"{rust_v:.1f}", f"{go_v:.1f}", f"{delta:+.1f}%"])
+            if abs(delta) > 5:
+                mark = "+ " if delta > 0 else "- "
+                table_data.append([base, f"{rust_v:.1f}", f"{go_v:.1f}", f"{mark}{delta:+.1f}%"])
+            else:
+                table_data.append([base, f"{rust_v:.1f}", f"{go_v:.1f}", f"{delta:+.1f}%"])
         else:
             table_data.append([base, f"{rust_v:.1f}"])
 

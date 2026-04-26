@@ -105,6 +105,7 @@ pub struct TlsConnector {
     cert_path: Option<String>,
     key_path: Option<String>,
     ca_path: Option<String>,
+    disable_custom_tls_first_byte: bool,
 }
 
 impl TlsConnector {
@@ -121,14 +122,35 @@ impl TlsConnector {
             cert_path,
             key_path,
             ca_path,
+            disable_custom_tls_first_byte: false,
+        }
+    }
+
+    #[must_use]
+    pub fn new_with_options(
+        server_name: String,
+        cert_path: Option<String>,
+        key_path: Option<String>,
+        ca_path: Option<String>,
+        disable_custom_tls_first_byte: bool,
+    ) -> Self {
+        Self {
+            name: "tls".into(),
+            server_name,
+            cert_path,
+            key_path,
+            ca_path,
+            disable_custom_tls_first_byte,
         }
     }
 
     /// Connect to the target address with TLS.
     ///
-    /// Writes the Go-frp TLS first-byte marker (`0x17`) before the TLS
-    /// handshake so that the server can distinguish TLS connections from
-    /// plain TCP.
+    /// When `disable_custom_tls_first_byte` is `false` (default), writes the
+    /// Go-frp TLS first-byte marker (`0x17`) before the TLS handshake so that
+    /// the server can distinguish TLS connections from plain TCP.
+    /// When `true`, skips the marker and starts the TLS handshake directly
+    /// (standard TLS `ClientHello`).
     ///
     /// # Errors
     /// Returns error if connection or TLS handshake fails.
@@ -136,9 +158,11 @@ impl TlsConnector {
         let mut tcp_stream = TcpStream::connect(addr).await?;
         tcp_stream.set_nodelay(true)?;
 
-        // Go frp requires a single `0x17` byte before the TLS handshake.
-        super::tls::write_tls_first_byte(&mut tcp_stream).await
-            .map_err(|e| anyhow::anyhow!(e))?;
+        if !self.disable_custom_tls_first_byte {
+            // Go frp requires a single `0x17` byte before the TLS handshake.
+            super::tls::write_tls_first_byte(&mut tcp_stream).await
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
 
         let config = super::tls::new_client_tls_config(
             self.cert_path.as_deref(),
@@ -330,6 +354,19 @@ impl ConnectorFactory {
         ca_path: Option<String>,
     ) -> Connector {
         Connector::Tls(TlsConnector::new(server_name, cert_path, key_path, ca_path))
+    }
+
+    #[must_use]
+    pub fn create_tls_with_options(
+        server_name: String,
+        cert_path: Option<String>,
+        key_path: Option<String>,
+        ca_path: Option<String>,
+        disable_custom_tls_first_byte: bool,
+    ) -> Connector {
+        Connector::Tls(TlsConnector::new_with_options(
+            server_name, cert_path, key_path, ca_path, disable_custom_tls_first_byte,
+        ))
     }
 
     #[must_use]

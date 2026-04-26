@@ -8,3 +8,4 @@ Cargo.lock
 e2e-report.html
 .bench-results
 session-*.md
+__pycache__
