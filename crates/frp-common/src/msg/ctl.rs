@@ -5,16 +5,16 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::types::MAX_MSG_LENGTH;
+use crate::buffer_pool;
 
 #[allow(clippy::missing_errors_doc)]
 pub async fn read_raw<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u8, Vec<u8>)> {
-    let mut type_buf = [0u8; 1];
-    reader.read_exact(&mut type_buf).await?;
-    let msg_type = type_buf[0];
-
-    let mut len_buf = [0u8; 8];
-    reader.read_exact(&mut len_buf).await?;
-    let length = i64::from_be_bytes(len_buf);
+    // Single 9-byte header read instead of two `read_exact` calls; this halves
+    // the syscalls/yield-points on the hot control-plane path.
+    let mut header = [0u8; 9];
+    reader.read_exact(&mut header).await?;
+    let msg_type = header[0];
+    let length = i64::from_be_bytes(header[1..9].try_into().unwrap());
 
     if length > MAX_MSG_LENGTH {
         bail!("message length {length} exceeds max {MAX_MSG_LENGTH}");
@@ -23,7 +23,8 @@ pub async fn read_raw<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u8, Vec<u
         bail!("message length {length} is negative");
     }
 
-    let mut payload = vec![0u8; usize::try_from(length)?];
+    let len = usize::try_from(length)?;
+    let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload).await?;
 
     Ok((msg_type, payload))
@@ -41,12 +42,27 @@ pub async fn write_msg<W: AsyncWrite + Unpin, T: serde::Serialize>(
     msg_type: u8,
     msg: &T,
 ) -> Result<()> {
-    let payload = serde_json::to_vec(msg)?;
-    let length = i64::try_from(payload.len())?;
+    // Build [type(1) | len(8) | payload] in a single thread-local pooled
+    // buffer.  This avoids:
+    //   * two `serde_json::to_vec` + `Vec` re-allocs per message,
+    //   * three short `write_all` calls (each potentially yielding the task),
+    //   * the per-call `flush` was already needed, but now the prior
+    //     write is contiguous so the underlying TCP socket emits one
+    //     packet/segment instead of three.
+    let mut buf = buffer_pool::get_buffer(256);
+    buf.clear();
+    // Reserve 9 bytes for the header — patched after we know the payload size.
+    buf.extend_from_slice(&[0u8; 9]);
+    serde_json::to_writer(&mut buf, msg)?;
+    let payload_len = buf.len() - 9;
+    let length = i64::try_from(payload_len)?;
+    buf[0] = msg_type;
+    buf[1..9].copy_from_slice(&length.to_be_bytes());
 
-    writer.write_u8(msg_type).await?;
-    writer.write_all(&length.to_be_bytes()).await?;
-    writer.write_all(&payload).await?;
+    let res = writer.write_all(&buf).await;
+    // Always recycle the buffer, even on error.
+    buffer_pool::return_buffer(buf);
+    res?;
     writer.flush().await?;
     Ok(())
 }
