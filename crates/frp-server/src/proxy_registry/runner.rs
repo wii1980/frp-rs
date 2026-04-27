@@ -50,6 +50,7 @@ pub(super) async fn run_tcp_proxy_via_work_conn(
                 match result {
                     Ok((user_conn, peer_addr)) => {
                         tracing::info!(proxy = %name, peer = %peer_addr, "accepted");
+                        let _ = user_conn.set_nodelay(true);
                         stats.active_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         stats.total_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
@@ -105,6 +106,7 @@ pub(super) async fn run_tcp_proxy_group(
             result = listener.accept() => {
                 match result {
                     Ok((user_conn, peer_addr)) => {
+                        let _ = user_conn.set_nodelay(true);
                         let member = {
                             let members = group.members.read().await;
                             if members.is_empty() {
@@ -222,8 +224,43 @@ async fn bridge_user_to_work_conn(
     Ok(())
 }
 
-struct UdpWorkConnEntry {
-    writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+/// Per-peer UDP forwarder state.
+///
+/// Replaces the old design where every incoming UDP datagram spawned a fresh
+/// task and contended on a global `tokio::Mutex` to look up the per-peer
+/// writer.  Now, the receive loop only does a `parking_lot::Mutex` lookup and
+/// a non-blocking `UnboundedSender::send` — orders of magnitude cheaper.
+struct UdpPeerEntry {
+    /// Channel that ferries inbound datagrams to the per-peer writer task.
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+}
+
+/// Receive-buffer size for the UDP listening socket (8 MiB).  Mirrors the
+/// kernel default ceiling on most Linux distros (`net.core.rmem_max`); if the
+/// runtime kernel ceiling is lower, the call silently falls back to whatever
+/// the kernel allows.  The Go reference frp pumps datagrams into a buffered
+/// channel which absorbs bursts; we get the same effect by sizing the kernel
+/// socket buffer up so packets aren't dropped before we drain them.
+const UDP_SOCKET_BUF_SIZE: usize = 8 * 1024 * 1024;
+
+/// Bind a UDP socket with large recv/send buffers via `socket2`.
+///
+/// `tokio::net::UdpSocket::bind()` cannot configure the send/recv buffer
+/// before bind; the kernel only honours `SO_RCVBUF` set on a fresh socket.
+fn bind_udp_with_buffers(listen_addr: &str) -> std::io::Result<tokio::net::UdpSocket> {
+    let bind_addr: std::net::SocketAddr = listen_addr.parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("invalid bind address {listen_addr}: {e}")))?;
+    let domain = if bind_addr.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    let _ = sock.set_recv_buffer_size(UDP_SOCKET_BUF_SIZE);
+    let _ = sock.set_send_buffer_size(UDP_SOCKET_BUF_SIZE);
+    sock.set_nonblocking(true)?;
+    sock.bind(&bind_addr.into())?;
+    tokio::net::UdpSocket::from_std(sock.into())
 }
 
 pub(super) async fn run_udp_proxy(
@@ -234,12 +271,17 @@ pub(super) async fn run_udp_proxy(
     shutdown_tx: broadcast::Sender<()>,
     stats: Arc<ProxyStats>,
 ) -> anyhow::Result<()> {
-    let socket = Arc::new(tokio::net::UdpSocket::bind(&listen_addr).await?);
+    let socket = Arc::new(bind_udp_with_buffers(&listen_addr)?);
     let mut shutdown_rx = shutdown_tx.subscribe();
-    let work_conn_map: Arc<tokio::sync::Mutex<HashMap<std::net::SocketAddr, UdpWorkConnEntry>>> =
-        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let work_conn_map: Arc<parking_lot::Mutex<HashMap<std::net::SocketAddr, UdpPeerEntry>>> =
+        Arc::new(parking_lot::Mutex::new(HashMap::new()));
 
-    tracing::info!(proxy = %name, listen = %listen_addr, "udp proxy listening (work-conn mode)");
+    tracing::info!(
+        proxy = %name,
+        listen = %listen_addr,
+        recv_buf = UDP_SOCKET_BUF_SIZE,
+        "udp proxy listening (work-conn mode, large buffers)"
+    );
 
     let mut buf = vec![0u8; 65535];
 
@@ -249,23 +291,43 @@ pub(super) async fn run_udp_proxy(
                 match result {
                     Ok((len, peer_addr)) => {
                         stats.bytes_received.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+
+                        // Fast path: peer already has a forwarder task.  Push
+                        // into its channel without spawning anything; if the
+                        // channel is closed (writer task gone), fall through
+                        // to the slow path to recreate.
+                        let existing_tx = {
+                            let map = work_conn_map.lock();
+                            map.get(&peer_addr).map(|e| e.tx.clone())
+                        };
+                        if let Some(tx) = existing_tx {
+                            if tx.send(buf[..len].to_vec()).is_ok() {
+                                continue;
+                            }
+                            // Channel closed — drop dead entry; slow path will
+                            // re-establish below.
+                            work_conn_map.lock().remove(&peer_addr);
+                        }
+
+                        // Slow path: first packet from this peer (or peer
+                        // recycled).  Set up the forwarder once.
                         stats.total_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         stats.active_connections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-                        let udp_data = buf[..len].to_vec();
                         let proxy_name = name.clone();
                         let run_id = run_id.clone();
                         let cm = cm.clone();
                         let stats = stats.clone();
                         let socket = socket.clone();
                         let work_conn_map = work_conn_map.clone();
+                        let initial_data = buf[..len].to_vec();
 
                         tokio::spawn(async move {
-                            if let Err(e) = handle_udp_packet(
-                                proxy_name.clone(), run_id, cm, &udp_data, peer_addr,
-                                socket, work_conn_map,
+                            if let Err(e) = run_udp_peer(
+                                proxy_name.clone(), run_id, cm, peer_addr,
+                                socket, work_conn_map, initial_data,
                             ).await {
-                                tracing::error!(proxy = %proxy_name, error = %e, "udp work-conn error");
+                                tracing::error!(proxy = %proxy_name, error = %e, "udp peer task error");
                             }
                             stats.active_connections.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         });
@@ -286,27 +348,19 @@ pub(super) async fn run_udp_proxy(
     Ok(())
 }
 
-async fn handle_udp_packet(
+/// Long-running per-peer task that owns one work connection.  It serialises
+/// inbound datagrams (received via the channel) into `UdpPacket` messages and
+/// delivers them to the remote frp client; concurrently, it reads response
+/// `UdpPacket`s from the client and `send_to`s them back to the peer.
+async fn run_udp_peer(
     proxy_name: String,
     run_id: String,
     cm: Arc<ControlManager>,
-    udp_data: &[u8],
     peer_addr: std::net::SocketAddr,
     socket: Arc<tokio::net::UdpSocket>,
-    work_conn_map: Arc<tokio::sync::Mutex<HashMap<std::net::SocketAddr, UdpWorkConnEntry>>>,
+    work_conn_map: Arc<parking_lot::Mutex<HashMap<std::net::SocketAddr, UdpPeerEntry>>>,
+    initial_data: Vec<u8>,
 ) -> anyhow::Result<()> {
-    let mut map = work_conn_map.lock().await;
-
-    if let Some(entry) = map.get_mut(&peer_addr) {
-        let udp_packet = msg::UdpPacket {
-            content: Some(udp_data.to_vec()),
-            local_addr: None,
-            remote_addr: Some(peer_addr.to_string()),
-        };
-        msg::write_msg(&mut entry.writer, msg::TYPE_UDP_PACKET, &udp_packet).await?;
-        return Ok(());
-    }
-
     let control = cm.get(&run_id)
         .ok_or_else(|| anyhow::anyhow!("control not found for run_id {run_id}"))?;
 
@@ -329,46 +383,68 @@ async fn handle_udp_packet(
     };
     msg::write_msg(&mut work_conn, msg::TYPE_START_WORK_CONN, &start).await?;
 
-    let udp_packet = msg::UdpPacket {
-        content: Some(udp_data.to_vec()),
-        local_addr: None,
-        remote_addr: Some(peer_addr.to_string()),
-    };
-    msg::write_msg(&mut work_conn, msg::TYPE_UDP_PACKET, &udp_packet).await?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
 
-    let (reader, writer) = tokio::io::split(work_conn);
-    map.insert(peer_addr, UdpWorkConnEntry { writer: Box::new(writer) });
+    // Insert into the routing map BEFORE we start the writer task so the
+    // dispatcher can already direct concurrent packets to us.
+    {
+        let mut map = work_conn_map.lock();
+        map.insert(peer_addr, UdpPeerEntry { tx: tx.clone() });
+    }
+    // Send the very first packet through the same channel so the writer
+    // task processes it in order with subsequent ones.
+    let _ = tx.send(initial_data);
+    drop(tx);
 
-    let socket_for_read = socket;
-    let proxy_name_for_read = proxy_name;
-    let map_for_cleanup = work_conn_map.clone();
-    drop(map);
+    let (mut reader, mut writer) = tokio::io::split(work_conn);
 
-    let mut reader = reader;
-    loop {
-        match msg::read_msg::<_, msg::UdpPacket>(&mut reader).await {
-            Ok(response) => {
-                if let Some(data) = response.content {
-                    if let Err(e) = socket_for_read.send_to(&data, peer_addr).await {
-                        tracing::error!(proxy = %proxy_name_for_read, error = %e, "send to client failed");
-                        break;
-                    }
-                }
-            }
-            Err(e) => {
-                if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof) {
-                    tracing::debug!(proxy = %proxy_name_for_read, "udp work conn closed");
-                } else {
-                    tracing::error!(proxy = %proxy_name_for_read, error = %e, "udp work conn read error");
-                }
+    let writer_task = async move {
+        while let Some(data) = rx.recv().await {
+            let udp_packet = msg::UdpPacket {
+                content: Some(data),
+                local_addr: None,
+                remote_addr: Some(peer_addr.to_string()),
+            };
+            if let Err(e) = msg::write_msg(&mut writer, msg::TYPE_UDP_PACKET, &udp_packet).await {
+                tracing::debug!(error = %e, peer = %peer_addr, "udp write_msg failed");
                 break;
             }
         }
+    };
+
+    let socket_for_read = socket;
+    let proxy_name_for_read = proxy_name;
+    let reader_task = async move {
+        loop {
+            match msg::read_msg::<_, msg::UdpPacket>(&mut reader).await {
+                Ok(response) => {
+                    if let Some(data) = response.content {
+                        if let Err(e) = socket_for_read.send_to(&data, peer_addr).await {
+                            tracing::error!(proxy = %proxy_name_for_read, error = %e, "send to client failed");
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof) {
+                        tracing::debug!(proxy = %proxy_name_for_read, "udp work conn closed");
+                    } else {
+                        tracing::debug!(proxy = %proxy_name_for_read, error = %e, "udp work conn read error");
+                    }
+                    break;
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        () = writer_task => {},
+        () = reader_task => {},
     }
 
-    let mut map = map_for_cleanup.lock().await;
-    map.remove(&peer_addr);
-
+    // Either side ended; tear down the routing entry so subsequent packets
+    // open a fresh forwarder.
+    work_conn_map.lock().remove(&peer_addr);
     Ok(())
 }
 
