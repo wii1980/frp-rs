@@ -550,15 +550,15 @@ where
             };
 
             match msg {
-                Message::Text(text) => {
-                    if local_writer.write_all(text.as_bytes()).await.is_err() {
-                        break;
-                    }
+                Message::Text(text)
+                    if local_writer.write_all(text.as_bytes()).await.is_err() =>
+                {
+                    break;
                 }
-                Message::Binary(data) => {
-                    if local_writer.write_all(&data).await.is_err() {
-                        break;
-                    }
+                Message::Binary(data)
+                    if local_writer.write_all(&data).await.is_err() =>
+                {
+                    break;
                 }
                 Message::Close(_) => {
                     break;

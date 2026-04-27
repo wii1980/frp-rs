@@ -5,9 +5,9 @@ const KEY_LEN: usize = 32;
 const IV_LEN: usize = 16;
 
 /// XOR `len` bytes of `src` into `dst` (in place).  Helper that LLVM can
-/// vectorize into `pxor` / SIMD instructions on x86_64 and `eor` on aarch64
+/// vectorize into `pxor` / SIMD instructions on `x86_64` and `eor` on aarch64
 /// because we operate on slices, not indexed reads.
-#[inline(always)]
+#[inline]
 fn xor_slice(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     for (d, s) in dst.iter_mut().zip(src.iter()) {

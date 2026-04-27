@@ -7,14 +7,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use super::types::MAX_MSG_LENGTH;
 use crate::buffer_pool;
 
-#[allow(clippy::missing_errors_doc)]
+#[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 pub async fn read_raw<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u8, Vec<u8>)> {
     // Single 9-byte header read instead of two `read_exact` calls; this halves
     // the syscalls/yield-points on the hot control-plane path.
     let mut header = [0u8; 9];
     reader.read_exact(&mut header).await?;
     let msg_type = header[0];
-    let length = i64::from_be_bytes(header[1..9].try_into().unwrap());
+    // `header[1..9]` is always 8 bytes because `header` is `[0u8; 9]`.
+    let length = i64::from_be_bytes(header[1..9].try_into().expect("header[1..9] is 8 bytes"));
 
     if length > MAX_MSG_LENGTH {
         bail!("message length {length} exceeds max {MAX_MSG_LENGTH}");

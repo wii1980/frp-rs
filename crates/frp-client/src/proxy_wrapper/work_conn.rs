@@ -59,6 +59,7 @@ pub async fn in_work_conn(
 /// Handle an incoming UDP work connection.
 #[allow(clippy::missing_errors_doc)]
 #[allow(clippy::missing_panics_doc)]
+#[allow(clippy::too_many_lines)]
 pub async fn in_udp_work_conn(
     work_conn: Box<dyn AsyncStream>,
     _start_work_conn: StartWorkConn,

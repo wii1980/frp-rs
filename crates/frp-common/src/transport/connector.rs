@@ -128,7 +128,7 @@ impl std::fmt::Debug for TlsConnector {
             .field("key_path", &self.key_path)
             .field("ca_path", &self.ca_path)
             .field("disable_custom_tls_first_byte", &self.disable_custom_tls_first_byte)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
