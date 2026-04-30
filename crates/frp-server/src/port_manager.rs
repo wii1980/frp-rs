@@ -57,8 +57,7 @@ impl PortManager {
     pub fn is_available(&self, port: u16) -> bool {
         self.used_ports
             .lock()
-            .map(|used| !used.contains_key(&port))
-            .unwrap_or(false)
+            .is_ok_and(|used| !used.contains_key(&port))
     }
 }
 

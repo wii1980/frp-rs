@@ -59,6 +59,7 @@ pub async fn in_work_conn(
 /// Handle an incoming UDP work connection.
 #[allow(clippy::missing_errors_doc)]
 #[allow(clippy::missing_panics_doc)]
+#[allow(clippy::too_many_lines)]
 pub async fn in_udp_work_conn(
     work_conn: Box<dyn AsyncStream>,
     _start_work_conn: StartWorkConn,
@@ -74,7 +75,22 @@ pub async fn in_udp_work_conn(
         "starting UDP proxy"
     );
 
-    let local_udp = UdpSocket::bind("0.0.0.0:0").await?;
+    // Use socket2 to enlarge the SO_RCVBUF/SO_SNDBUF (8 MiB each) before
+    // bind — `tokio::net::UdpSocket::bind` would lock us into the kernel's
+    // default (typically 208 KiB), causing burst loss with a high-rate UDP
+    // forwarder.
+    let local_udp = {
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
+        let _ = sock.set_send_buffer_size(8 * 1024 * 1024);
+        sock.set_nonblocking(true)?;
+        sock.bind(&"0.0.0.0:0".parse::<std::net::SocketAddr>().unwrap().into())?;
+        UdpSocket::from_std(sock.into())?
+    };
     local_udp.connect(&local_addr).await?;
 
     proxy.connection_opened();

@@ -22,7 +22,11 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    let (n_a, n_b) = tokio::io::copy_bidirectional(a, b).await?;
+    // Use the 256 KB variant rather than the default 8 KB to keep the kernel
+    // TCP send queue topped up over high-RTT or high-bandwidth links.
+    // Sustained 100 MB+ TCP transfers are noticeably bottlenecked at 8 KB
+    // because each `read()`/`write()` syscall is capped at the buffer size.
+    let (n_a, n_b) = tokio::io::copy_bidirectional_with_sizes(a, b, COPY_BUF_SIZE, COPY_BUF_SIZE).await?;
     Ok(n_a + n_b)
 }
 
@@ -350,6 +354,10 @@ impl TcpProxy {
                     match result {
                         Ok((client_conn, peer_addr)) => {
                             tracing::info!(proxy = %self.name, peer = %peer_addr, "accepted");
+                            // TCP_NODELAY: small writes (especially the
+                            // 8KB-aligned encrypted frames or bench probe
+                            // requests) shouldn't be Nagle-delayed.
+                            let _ = client_conn.set_nodelay(true);
 
                             let target_addr = self.local_addr();
                             let proxy_name = self.name.clone();
@@ -362,6 +370,7 @@ impl TcpProxy {
                                 let result = tokio::net::TcpStream::connect(&target_addr).await;
                                 match result {
                                     Ok(local_conn) => {
+                                        let _ = local_conn.set_nodelay(true);
                                         if let Err(e) = join(client_conn, local_conn).await {
                                             tracing::error!(proxy = %proxy_name, error = %e, "join error");
                                         }
@@ -587,8 +596,8 @@ impl UdpProxy {
                 socket2::Type::DGRAM,
                 Some(socket2::Protocol::UDP),
             )?;
-            sock.set_recv_buffer_size(4 * 1024 * 1024).ok();
-            sock.set_send_buffer_size(4 * 1024 * 1024).ok();
+            sock.set_recv_buffer_size(8 * 1024 * 1024).ok();
+            sock.set_send_buffer_size(8 * 1024 * 1024).ok();
             sock.bind(&bind_addr.into())?;
             sock.set_nonblocking(true)?;
             tokio::net::UdpSocket::from_std(sock.into())?
@@ -609,8 +618,8 @@ impl UdpProxy {
                 socket2::Type::DGRAM,
                 Some(socket2::Protocol::UDP),
             )?;
-            sock.set_recv_buffer_size(4 * 1024 * 1024).ok();
-            sock.set_send_buffer_size(4 * 1024 * 1024).ok();
+            sock.set_recv_buffer_size(8 * 1024 * 1024).ok();
+            sock.set_send_buffer_size(8 * 1024 * 1024).ok();
             sock.set_nonblocking(true)?;
             tokio::net::UdpSocket::from_std(sock.into())?
         };

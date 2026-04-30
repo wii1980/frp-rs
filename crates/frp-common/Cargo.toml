@@ -1,6 +1,10 @@
 [package]
 name = "frp-common"
 version = "0.1.0"
+description = "Common library for frp-rs: config parsing, protocol messages, transport layer, plugin system, and auth"
+license = "Apache-2.0"
+repository = "https://gitee.com/wfeii1980/frp-rs"
+authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 

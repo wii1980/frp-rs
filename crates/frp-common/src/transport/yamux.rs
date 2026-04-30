@@ -10,10 +10,22 @@ pub type YamuxStream = StreamHandle;
 /// flow-control stalls during bulk transfers.
 pub const DEFAULT_MAX_STREAM_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
 
+/// Accept backlog: number of pending sub-streams the server side will buffer
+/// before back-pressuring the peer.  The library default (256) is too low for
+/// high-fan-in workloads; bump to 1024 to better match the connection-pool /
+/// LB scenarios common in frp.
+pub const DEFAULT_ACCEPT_BACKLOG: usize = 1024;
+
+/// Maximum concurrent streams.  Default is 65535; we set it explicitly to
+/// document the limit.
+pub const DEFAULT_MAX_STREAM_COUNT: usize = 65535;
+
 #[must_use]
 pub fn new_config() -> Config {
     Config {
         max_stream_window_size: DEFAULT_MAX_STREAM_WINDOW_SIZE,
+        accept_backlog: DEFAULT_ACCEPT_BACKLOG,
+        max_stream_count: DEFAULT_MAX_STREAM_COUNT,
         ..Config::default()
     }
 }

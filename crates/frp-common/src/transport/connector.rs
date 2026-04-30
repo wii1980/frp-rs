@@ -1,5 +1,3 @@
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpStream;
@@ -26,15 +24,19 @@ pub enum Connector {
 impl Connector {
     /// Connect to the target address.
     ///
+    /// Uses an `async fn` form so the compiler stores the returned future on
+    /// the stack of the awaiting task — eliminating the per-call
+    /// `Box<dyn Future>` allocation that the previous explicit
+    /// `Pin<Box<dyn Future + Send>>` signature required.
+    ///
     /// # Errors
     /// Returns error if connection fails.
-    #[must_use]
-    pub fn connect<'a>(&'a self, addr: &'a str) -> Pin<Box<dyn Future<Output = Result<Box<dyn AsyncStream>>> + Send + 'a>> {
+    pub async fn connect(&self, addr: &str) -> Result<Box<dyn AsyncStream>> {
         match self {
-            Connector::Tcp(c) => Box::pin(c.connect(addr)),
-            Connector::Tls(c) => Box::pin(c.connect(addr)),
-            Connector::Quic(c) => Box::pin(c.connect(addr)),
-            Connector::Yamux(c) => Box::pin(c.connect(addr)),
+            Connector::Tcp(c) => c.connect(addr).await,
+            Connector::Tls(c) => c.connect(addr).await,
+            Connector::Quic(c) => c.connect(addr).await,
+            Connector::Yamux(c) => c.connect(addr).await,
         }
     }
 
@@ -98,7 +100,15 @@ impl TcpConnector {
 }
 
 /// TLS connector implementation.
-#[derive(Debug, Clone)]
+///
+/// `cached_connector` lazily builds the `tokio_rustls::TlsConnector` (which
+/// internally holds `Arc<rustls::ClientConfig>`) on the first `connect()`
+/// call and reuses it for every subsequent connection.  Without this cache,
+/// each call would re-parse PEM cert/CA files and rebuild the entire
+/// `ClientConfig` from scratch — pinned to ~1ms of work per handshake plus
+/// disabling rustls' built-in session resumption (the `Resumption` cache
+/// lives inside `ClientConfig`, so a fresh config = a fresh empty cache).
+#[derive(Clone)]
 pub struct TlsConnector {
     name: String,
     server_name: String,
@@ -106,6 +116,20 @@ pub struct TlsConnector {
     key_path: Option<String>,
     ca_path: Option<String>,
     disable_custom_tls_first_byte: bool,
+    cached_connector: Arc<std::sync::OnceLock<tokio_rustls::TlsConnector>>,
+}
+
+impl std::fmt::Debug for TlsConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsConnector")
+            .field("name", &self.name)
+            .field("server_name", &self.server_name)
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .field("ca_path", &self.ca_path)
+            .field("disable_custom_tls_first_byte", &self.disable_custom_tls_first_byte)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TlsConnector {
@@ -123,6 +147,7 @@ impl TlsConnector {
             key_path,
             ca_path,
             disable_custom_tls_first_byte: false,
+            cached_connector: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -141,7 +166,31 @@ impl TlsConnector {
             key_path,
             ca_path,
             disable_custom_tls_first_byte,
+            cached_connector: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Build (or reuse) the cached `tokio_rustls::TlsConnector`.
+    fn get_or_init_connector(&self) -> Result<tokio_rustls::TlsConnector> {
+        if let Some(c) = self.cached_connector.get() {
+            return Ok(c.clone());
+        }
+        let config = super::tls::new_client_tls_config(
+            self.cert_path.as_deref(),
+            self.key_path.as_deref(),
+            self.ca_path.as_deref(),
+            &self.server_name,
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+        let new_connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        // OnceLock::set is racy across threads — if two threads race to
+        // initialize, only the first wins, the other reuses the winner's value.
+        let _ = self.cached_connector.set(new_connector.clone());
+        Ok(self
+            .cached_connector
+            .get()
+            .cloned()
+            .unwrap_or(new_connector))
     }
 
     /// Connect to the target address with TLS.
@@ -159,19 +208,11 @@ impl TlsConnector {
         tcp_stream.set_nodelay(true)?;
 
         if !self.disable_custom_tls_first_byte {
-            // Go frp requires a single `0x17` byte before the TLS handshake.
             super::tls::write_tls_first_byte(&mut tcp_stream).await
                 .map_err(|e| anyhow::anyhow!(e))?;
         }
 
-        let config = super::tls::new_client_tls_config(
-            self.cert_path.as_deref(),
-            self.key_path.as_deref(),
-            self.ca_path.as_deref(),
-            &self.server_name,
-        ).map_err(|e| anyhow::anyhow!(e))?;
-
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let connector = self.get_or_init_connector()?;
         let domain = rustls::pki_types::ServerName::try_from(self.server_name.as_str())
             .map_err(|e| anyhow::anyhow!("invalid server name: {e}"))?;
 
@@ -258,7 +299,14 @@ impl YamuxConnector {
             anyhow::bail!("yamux session is closed");
         }
 
-        let stream = self.base.connect(addr).await?;
+        // `self.base.connect` is also an `async fn` — and Connector::Yamux
+        // dispatches back to YamuxConnector::connect, which makes the future
+        // type recursive.  Box only this one inner future so the outer
+        // Connector::connect path stays Box-free for the common Tcp/Tls/Quic
+        // cases.  This Box only fires on the *first* connection that
+        // initializes the yamux session; subsequent stream opens go through
+        // the lock-free fast path above.
+        let stream = Box::pin(self.base.connect(addr)).await?;
 
         let mut config = super::yamux::new_config();
         config.enable_keepalive = true;

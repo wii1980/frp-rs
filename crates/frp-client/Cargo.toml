@@ -1,6 +1,10 @@
 [package]
 name = "frp-client"
 version = "0.1.0"
+description = "Client core library for frp-rs: control connection, proxy management, visitors, and health checks"
+license = "Apache-2.0"
+repository = "https://gitee.com/wfeii1980/frp-rs"
+authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
@@ -21,6 +25,8 @@ axum = { workspace = true }
 tower-http = { workspace = true }
 base64 = "0.22"
 reqwest = { workspace = true }
+socket2 = { version = "0.6", features = ["all"] }
+parking_lot = { workspace = true }
 
 [lints]
 workspace = true

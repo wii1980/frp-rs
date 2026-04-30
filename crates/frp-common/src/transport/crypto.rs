@@ -4,6 +4,17 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 const KEY_LEN: usize = 32;
 const IV_LEN: usize = 16;
 
+/// XOR `len` bytes of `src` into `dst` (in place).  Helper that LLVM can
+/// vectorize into `pxor` / SIMD instructions on `x86_64` and `eor` on aarch64
+/// because we operate on slices, not indexed reads.
+#[inline]
+fn xor_slice(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        *d ^= *s;
+    }
+}
+
 /// Derive AES-256 key from auth token via SHA-256 (matches Go golib crypto).
 #[must_use]
 pub fn derive_key(token: &str) -> [u8; KEY_LEN] {
@@ -37,45 +48,90 @@ impl Cfb256Encryptor {
         Self { cipher, reg, pos: 16 }
     }
 
-    #[allow(clippy::needless_range_loop)]
     fn encrypt(&mut self, buf: &mut [u8]) {
-        let mut i = 0;
-        while i < buf.len() {
-            if self.pos == 16 {
-                let mut block = GenericArray::clone_from_slice(&self.reg);
-                self.cipher.encrypt_block(&mut block);
-                self.reg.copy_from_slice(&block);
-                self.pos = 0;
-            }
-            let n = std::cmp::min(buf.len() - i, 16 - self.pos);
-            for j in 0..n {
-                let ct = buf[i + j] ^ self.reg[self.pos + j];
-                buf[i + j] = ct;
-                self.reg[self.pos + j] = ct;
-            }
+        let mut buf = buf;
+
+        // 1. Drain the partial keystream block first (slow path, sub-block).
+        if self.pos < 16 && !buf.is_empty() {
+            let avail = 16 - self.pos;
+            let n = avail.min(buf.len());
+            let (head, rest) = buf.split_at_mut(n);
+            xor_slice(head, &self.reg[self.pos..self.pos + n]);
+            self.reg[self.pos..self.pos + n].copy_from_slice(head);
             self.pos += n;
-            i += n;
+            buf = rest;
+        }
+
+        // 2. Whole-block fast path: regenerate keystream once per 16 bytes.
+        //    Using slice operations (rather than indexed loops) lets LLVM emit
+        //    `pxor` / 128-bit SIMD on x86_64 and matching NEON on aarch64.
+        while buf.len() >= 16 {
+            debug_assert_eq!(self.pos, 16);
+            let mut block = GenericArray::clone_from_slice(&self.reg);
+            self.cipher.encrypt_block(&mut block);
+            // `self.reg` becomes the keystream block; XOR into the next 16
+            // bytes of `buf` and copy the produced ciphertext back into
+            // `self.reg` for the next round (CFB feedback).
+            let (chunk, rest) = buf.split_at_mut(16);
+            xor_slice(chunk, block.as_slice());
+            self.reg.copy_from_slice(chunk);
+            buf = rest;
+        }
+
+        // 3. Tail (< 16 bytes): refill keystream and consume remainder.
+        if !buf.is_empty() {
+            let mut block = GenericArray::clone_from_slice(&self.reg);
+            self.cipher.encrypt_block(&mut block);
+            self.reg.copy_from_slice(&block);
+            self.pos = 0;
+            let n = buf.len();
+            xor_slice(buf, &self.reg[..n]);
+            self.reg[..n].copy_from_slice(buf);
+            self.pos = n;
         }
     }
 
-    #[allow(clippy::needless_range_loop)]
     fn decrypt(&mut self, buf: &mut [u8]) {
-        let mut i = 0;
-        while i < buf.len() {
-            if self.pos == 16 {
-                let mut block = GenericArray::clone_from_slice(&self.reg);
-                self.cipher.encrypt_block(&mut block);
-                self.reg.copy_from_slice(&block);
-                self.pos = 0;
-            }
-            let n = std::cmp::min(buf.len() - i, 16 - self.pos);
-            for j in 0..n {
-                let ct = buf[i + j];
-                buf[i + j] = ct ^ self.reg[self.pos + j];
-                self.reg[self.pos + j] = ct;
-            }
+        let mut buf = buf;
+
+        if self.pos < 16 && !buf.is_empty() {
+            let avail = 16 - self.pos;
+            let n = avail.min(buf.len());
+            let (head, rest) = buf.split_at_mut(n);
+            // For decrypt, feedback register receives ciphertext (input).
+            // We must save ciphertext BEFORE XORing it into plaintext.
+            let mut ct = [0u8; 16];
+            ct[..n].copy_from_slice(head);
+            xor_slice(head, &self.reg[self.pos..self.pos + n]);
+            self.reg[self.pos..self.pos + n].copy_from_slice(&ct[..n]);
             self.pos += n;
-            i += n;
+            buf = rest;
+        }
+
+        while buf.len() >= 16 {
+            debug_assert_eq!(self.pos, 16);
+            let mut block = GenericArray::clone_from_slice(&self.reg);
+            self.cipher.encrypt_block(&mut block);
+            let (chunk, rest) = buf.split_at_mut(16);
+            // Snapshot ciphertext into a fresh register, then decrypt in place.
+            let mut new_reg = [0u8; 16];
+            new_reg.copy_from_slice(chunk);
+            xor_slice(chunk, block.as_slice());
+            self.reg.copy_from_slice(&new_reg);
+            buf = rest;
+        }
+
+        if !buf.is_empty() {
+            let mut block = GenericArray::clone_from_slice(&self.reg);
+            self.cipher.encrypt_block(&mut block);
+            self.reg.copy_from_slice(&block);
+            self.pos = 0;
+            let n = buf.len();
+            let mut ct = [0u8; 16];
+            ct[..n].copy_from_slice(buf);
+            xor_slice(buf, &self.reg[..n]);
+            self.reg[..n].copy_from_slice(&ct[..n]);
+            self.pos = n;
         }
     }
 }
@@ -168,8 +224,17 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CryptoWriter<W> {
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
 
-        this.crypt_buf.clear();
-        this.crypt_buf.extend_from_slice(buf);
+        // Resize-then-copy avoids the implicit grow path of `extend_from_slice`
+        // (capacity doubling + memcpy) that `clear() + extend` triggers each
+        // time the buffer is reused with a larger payload.  Capacity stays
+        // monotonically large, but the per-call work is a single bounded
+        // memcpy + in-place encrypt.
+        if this.crypt_buf.len() < buf.len() {
+            this.crypt_buf.resize(buf.len(), 0);
+        } else {
+            this.crypt_buf.truncate(buf.len());
+        }
+        this.crypt_buf[..buf.len()].copy_from_slice(buf);
         this.enc.encrypt(&mut this.crypt_buf);
 
         let pinned = std::pin::Pin::new(&mut this.inner);
@@ -231,23 +296,42 @@ impl CfbEncryptor {
         }
     }
 
-    #[allow(clippy::needless_range_loop)]
     fn encrypt(&mut self, buf: &mut [u8]) {
-        let mut i = 0;
-        while i < buf.len() {
-            if self.out_used == 16 {
-                let mut block = GenericArray::clone_from_slice(&self.next_reg);
-                self.cipher.encrypt_block(&mut block);
-                self.keystream.copy_from_slice(&block);
-                self.out_used = 0;
-            }
-            let n = std::cmp::min(buf.len() - i, 16 - self.out_used);
-            for j in 0..n {
-                buf[i + j] ^= self.keystream[self.out_used + j];
-                self.next_reg[self.out_used + j] = buf[i + j];
-            }
+        let mut buf = buf;
+
+        // Drain partial keystream first (sub-block carry-over).
+        if self.out_used < 16 && !buf.is_empty() {
+            let avail = 16 - self.out_used;
+            let n = avail.min(buf.len());
+            let (head, rest) = buf.split_at_mut(n);
+            xor_slice(head, &self.keystream[self.out_used..self.out_used + n]);
+            self.next_reg[self.out_used..self.out_used + n].copy_from_slice(head);
             self.out_used += n;
-            i += n;
+            buf = rest;
+        }
+
+        // Whole-block fast path: SIMD-friendly slice XOR.
+        while buf.len() >= 16 {
+            debug_assert_eq!(self.out_used, 16);
+            let mut block = GenericArray::clone_from_slice(&self.next_reg);
+            self.cipher.encrypt_block(&mut block);
+            self.keystream.copy_from_slice(&block);
+            let (chunk, rest) = buf.split_at_mut(16);
+            xor_slice(chunk, &self.keystream);
+            self.next_reg.copy_from_slice(chunk);
+            buf = rest;
+        }
+
+        // Tail (< 16 bytes): refill keystream and consume.
+        if !buf.is_empty() {
+            let mut block = GenericArray::clone_from_slice(&self.next_reg);
+            self.cipher.encrypt_block(&mut block);
+            self.keystream.copy_from_slice(&block);
+            self.out_used = 0;
+            let n = buf.len();
+            xor_slice(buf, &self.keystream[..n]);
+            self.next_reg[..n].copy_from_slice(buf);
+            self.out_used = n;
         }
     }
 }
@@ -273,24 +357,40 @@ impl CfbDecryptor {
         }
     }
 
-    #[allow(clippy::needless_range_loop)]
     fn decrypt(&mut self, buf: &mut [u8]) {
-        let mut i = 0;
-        while i < buf.len() {
-            if self.out_used == 16 {
-                let mut block = GenericArray::clone_from_slice(&self.next_reg);
-                self.cipher.encrypt_block(&mut block);
-                self.keystream.copy_from_slice(&block);
-                self.out_used = 0;
-            }
-            let n = std::cmp::min(buf.len() - i, 16 - self.out_used);
-            for j in 0..n {
-                let ct = buf[i + j];
-                self.next_reg[self.out_used + j] = ct;
-                buf[i + j] = ct ^ self.keystream[self.out_used + j];
-            }
+        let mut buf = buf;
+
+        if self.out_used < 16 && !buf.is_empty() {
+            let avail = 16 - self.out_used;
+            let n = avail.min(buf.len());
+            let (head, rest) = buf.split_at_mut(n);
+            // Save ciphertext into feedback register before XOR overwrites it.
+            self.next_reg[self.out_used..self.out_used + n].copy_from_slice(head);
+            xor_slice(head, &self.keystream[self.out_used..self.out_used + n]);
             self.out_used += n;
-            i += n;
+            buf = rest;
+        }
+
+        while buf.len() >= 16 {
+            debug_assert_eq!(self.out_used, 16);
+            let mut block = GenericArray::clone_from_slice(&self.next_reg);
+            self.cipher.encrypt_block(&mut block);
+            self.keystream.copy_from_slice(&block);
+            let (chunk, rest) = buf.split_at_mut(16);
+            self.next_reg.copy_from_slice(chunk);
+            xor_slice(chunk, &self.keystream);
+            buf = rest;
+        }
+
+        if !buf.is_empty() {
+            let mut block = GenericArray::clone_from_slice(&self.next_reg);
+            self.cipher.encrypt_block(&mut block);
+            self.keystream.copy_from_slice(&block);
+            self.out_used = 0;
+            let n = buf.len();
+            self.next_reg[..n].copy_from_slice(buf);
+            xor_slice(buf, &self.keystream[..n]);
+            self.out_used = n;
         }
     }
 }
@@ -443,8 +543,12 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for GoCompatCryptoWriter<W> {
             return pinned.poll_write(cx, buf);
         }
 
-        this.crypt_buf.clear();
-        this.crypt_buf.extend_from_slice(buf);
+        if this.crypt_buf.len() < buf.len() {
+            this.crypt_buf.resize(buf.len(), 0);
+        } else {
+            this.crypt_buf.truncate(buf.len());
+        }
+        this.crypt_buf[..buf.len()].copy_from_slice(buf);
         this.enc.as_mut().unwrap().encrypt(&mut this.crypt_buf);
 
         let pinned = std::pin::Pin::new(&mut this.inner);

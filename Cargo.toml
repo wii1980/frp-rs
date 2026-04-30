@@ -12,7 +12,8 @@ members = [
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
-repository = "https://github.com/fatedier/frp"
+repository = "https://gitee.com/wfeii1980/frp-rs"
+authors = ["wfeii1980 <wfeii@163.com>"]
 
 [workspace.lints.rust]
 # unsafe_code = "warn"
@@ -52,7 +53,7 @@ bytes = "1"
 dashmap = "6"
 
 # 网络
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rcgen = "0.13"
 
@@ -93,11 +94,12 @@ async-trait = "0.1"
 
 # 无锁数据结构
 crossbeam = "0.8"
+parking_lot = "0.12"
 
 # 内部 crate
-frp-common = { path = "crates/frp-common" }
-frp-server = { path = "crates/frp-server" }
-frp-client = { path = "crates/frp-client" }
+frp-common = { version = "0.1.0", path = "crates/frp-common" }
+frp-server = { version = "0.1.0", path = "crates/frp-server" }
+frp-client = { version = "0.1.0", path = "crates/frp-client" }
 
 # Web API
 axum = { version = "0.8", features = ["tokio"] }
