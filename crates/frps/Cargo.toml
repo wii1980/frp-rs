@@ -1,6 +1,10 @@
 [package]
 name = "frps"
 version = "0.1.0"
+description = "frp server binary - a fast reverse proxy server compatible with frp (Go)"
+license = "Apache-2.0"
+repository = "https://gitee.com/wfeii1980/frp-rs"
+authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 

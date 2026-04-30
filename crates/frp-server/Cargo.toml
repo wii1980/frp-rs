@@ -1,6 +1,10 @@
 [package]
 name = "frp-server"
 version = "0.1.0"
+description = "Server core library for frp-rs: proxy registration, vhost routing, NAT coordination, and dashboard"
+license = "Apache-2.0"
+repository = "https://gitee.com/wfeii1980/frp-rs"
+authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
