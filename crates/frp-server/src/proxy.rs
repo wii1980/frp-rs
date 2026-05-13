@@ -6,43 +6,14 @@ use tokio::sync::broadcast;
 use frp_common::transport::{GoCompatCryptoReader, GoCompatCryptoWriter, SnappyReader, SnappyWriter};
 
 const BUF_CAPACITY: usize = 256 * 1024;  // 256KB buffer capacity
-const COPY_BUF_SIZE_LARGE: usize = 256 * 1024;  // 256KB for data channels
-const COPY_BUF_SIZE_SMALL: usize = 8 * 1024;    // 8KB for control/short-lived connections
+const COPY_BUF_SIZE: usize = 256 * 1024;
 
-/// Concurrent bidirectional copy with adaptive buffer sizing.
-///
-/// Uses a smaller buffer (8KB) by default — suitable for control channels and
-/// health probes. Callers expecting sustained high-throughput transfers should
-/// use [`copy_bidirectional_large`] (256KB).
 async fn copy_bidirectional_concurrent<A, B>(a: &mut A, b: &mut B) -> std::io::Result<u64>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    copy_bidirectional_sized(a, b, COPY_BUF_SIZE_SMALL, COPY_BUF_SIZE_SMALL).await
-}
-
-/// High-throughput variant with 256KB buffers for data channels.
-async fn copy_bidirectional_large<A, B>(a: &mut A, b: &mut B) -> std::io::Result<u64>
-where
-    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
-{
-    copy_bidirectional_sized(a, b, COPY_BUF_SIZE_LARGE, COPY_BUF_SIZE_LARGE).await
-}
-
-async fn copy_bidirectional_sized<A, B>(
-    a: &mut A,
-    b: &mut B,
-    read_buf_size: usize,
-    write_buf_size: usize,
-) -> std::io::Result<u64>
-where
-    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
-{
-    let (n_a, n_b) =
-        tokio::io::copy_bidirectional_with_sizes(a, b, read_buf_size, write_buf_size).await?;
+    let (n_a, n_b) = tokio::io::copy_bidirectional_with_sizes(a, b, COPY_BUF_SIZE, COPY_BUF_SIZE).await?;
     Ok(n_a + n_b)
 }
 
@@ -58,7 +29,7 @@ where
 {
     let mut a = a;
     let mut b = b;
-    match copy_bidirectional_large(&mut a, &mut b).await {
+    match copy_bidirectional_concurrent(&mut a, &mut b).await {
         Ok(_) => Ok(()),
         Err(e) if matches!(
             e.kind(),
@@ -78,10 +49,6 @@ where
 /// opposite write half is shut down and the remaining direction can finish
 /// promptly. Avoids the `tokio::join!(copy, copy)` deadlock where both copies
 /// would otherwise wait forever if only one direction closes.
-///
-/// Uses 8KB buffers — suitable for control channels and short-lived
-/// connections. For sustained high-throughput data channels, use
-/// [`join_large`] (256KB).
 ///
 /// # Errors
 /// Returns error if either direction fails (excluding normal EOF).
@@ -144,7 +111,7 @@ where
 
     let mut b_joined = tokio::io::join(b_reader, b_writer);
 
-    match tokio::io::copy_bidirectional_with_sizes(&mut a_joined, &mut b_joined, COPY_BUF_SIZE_LARGE, COPY_BUF_SIZE_LARGE).await {
+    match tokio::io::copy_bidirectional_with_sizes(&mut a_joined, &mut b_joined, COPY_BUF_SIZE, COPY_BUF_SIZE).await {
         Ok(_) => Ok(()),
         Err(e) if matches!(
             e.kind(),
