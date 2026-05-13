@@ -119,8 +119,7 @@ codegen-units = 1
 opt-level = 3
 # 生产环境完全去除符号信息以减小二进制大小
 strip = true
-# 使用abort减少panic处理开销
-panic = "abort"
+# panic = "abort"  # disabled: tokio task panics would crash entire process
 # 增量编译关闭以获得更好的优化
 incremental = false
 

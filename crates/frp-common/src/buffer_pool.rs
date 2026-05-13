@@ -14,6 +14,9 @@ const NUM_BUCKETS: usize = 32;
 pub struct BufferPool {
     /// Bucketed pool: `buckets[b]` holds buffers with capacity ≈ 2^b.
     buckets: RefCell<[Vec<Vec<u8>>; NUM_BUCKETS]>,
+    /// Bitset of non-empty buckets. Bucket `b` is non-empty iff bit `b` is set.
+    /// Eltminates O(bucket-count) scanning in `get()` when many buckets are empty.
+    non_empty_mask: RefCell<u32>,
     /// Maximum number of buffers to keep across all buckets.
     max_pool_size: usize,
     /// Current total across all buckets (cached to avoid O(N) sum).
@@ -36,6 +39,7 @@ impl BufferPool {
     pub fn new(max_pool_size: usize) -> Self {
         Self {
             buckets: RefCell::new(std::array::from_fn(|_| Vec::new())),
+            non_empty_mask: RefCell::new(0),
             max_pool_size,
             total_count: RefCell::new(0),
         }
@@ -45,16 +49,23 @@ impl BufferPool {
     /// Returns a buffer from the pool if available, or allocates a new one.
     pub fn get(&self, min_capacity: usize) -> Vec<u8> {
         let mut buckets = self.buckets.borrow_mut();
+        let mut mask = self.non_empty_mask.borrow_mut();
         let idx = bucket_index(min_capacity);
 
-        // Scan from idx upward — a buffer in a higher bucket has larger capacity.
-        for i in idx..NUM_BUCKETS {
-            if let Some(buffer) = buckets[i].pop() {
+        let candidate_mask = *mask >> idx;
+        if candidate_mask != 0 {
+            let bucket = idx + (candidate_mask.trailing_zeros() as usize);
+            if let Some(buffer) = buckets[bucket].pop() {
                 *self.total_count.borrow_mut() -= 1;
+                if buckets[bucket].is_empty() {
+                    *mask &= !(1 << bucket);
+                }
                 return buffer;
             }
         }
 
+        drop(buckets);
+        drop(mask);
         Vec::with_capacity(min_capacity)
     }
 
@@ -68,8 +79,12 @@ impl BufferPool {
 
         let idx = bucket_index(buffer.capacity());
         let mut buckets = self.buckets.borrow_mut();
+        let was_empty = buckets[idx].is_empty();
         buckets[idx].push(buffer);
         *total += 1;
+        if was_empty {
+            *self.non_empty_mask.borrow_mut() |= 1 << idx;
+        }
     }
 
     /// Get a buffer with exact capacity (rounded to next power of two).

@@ -252,7 +252,7 @@ async fn list_clients(State(state): State<AppState>) -> Json<Vec<ClientInfo>> {
                 run_id: control.run_id.clone(),
                 user: control.user.clone(),
                 client_id: control.client_id.clone(),
-                proxy_count: control.proxy_ports.len(),
+                proxy_count: control.proxy_count(),
             }
         })
         .collect();
@@ -271,7 +271,7 @@ async fn get_client(
         run_id: control.run_id.clone(),
         user: control.user.clone(),
         client_id: control.client_id.clone(),
-        proxy_count: control.proxy_ports.len(),
+        proxy_count: control.proxy_count(),
     }))
 }
 

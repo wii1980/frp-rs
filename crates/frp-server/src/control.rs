@@ -42,30 +42,32 @@ impl WorkConnPool {
 
     #[must_use]
     pub async fn take(&self, timeout: Duration) -> Option<Box<dyn AsyncStream>> {
-        // 首先尝试无等待获取连接
+        // Fast path: try to pop without waiting.
         if let Some(conn) = self.pool.pop() {
             return Some(conn);
         }
 
-        // 等待通知（带超时）
-        let notified = self.notify.notified();
-        match tokio::time::timeout(timeout, notified).await {
-            Ok(()) => {
-                // 被通知，尝试获取连接
-                // 可能有多个等待者被唤醒，所以需要循环尝试
-                for _ in 0..3 {
+        // Wait with timeout.  Loop on notification because `notify_one()`
+        // may wake multiple waiters racing for the same single connection;
+        // each loser must re-register its interest and wait again.
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+
+            tokio::select! {
+                () = self.notify.notified() => {
                     if let Some(conn) = self.pool.pop() {
                         return Some(conn);
                     }
-                    // 短暂让步以避免忙等待
-                    tokio::task::yield_now().await;
+                    // Spurious wakeup or another waiter took the connection —
+                    // loop back and re-register for the next notification.
                 }
-                // 最终尝试
-                self.pool.pop()
-            }
-            Err(_) => {
-                // 超时
-                None
+                () = tokio::time::sleep(remaining) => {
+                    return None;
+                }
             }
         }
     }
@@ -87,7 +89,7 @@ pub struct Control {
     pub user: String,
     pub client_id: String,
     pub login_msg: msg::Login,
-    pub proxy_ports: std::collections::HashMap<String, u16>,
+    proxy_ports: std::collections::HashMap<String, u16>,
     pub pool_count: i32,
 
     msg_tx: mpsc::UnboundedSender<OutMsg>,
@@ -122,6 +124,11 @@ impl Control {
 
     pub fn remove_proxy_port(&mut self, proxy_name: &str) -> Option<u16> {
         self.proxy_ports.remove(proxy_name)
+    }
+
+    #[must_use]
+    pub fn proxy_count(&self) -> usize {
+        self.proxy_ports.len()
     }
 
     /// # Errors
