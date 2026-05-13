@@ -170,7 +170,6 @@ impl TlsConnector {
         }
     }
 
-    /// Build (or reuse) the cached `tokio_rustls::TlsConnector`.
     fn get_or_init_connector(&self) -> Result<tokio_rustls::TlsConnector> {
         if let Some(c) = self.cached_connector.get() {
             return Ok(c.clone());
@@ -183,14 +182,13 @@ impl TlsConnector {
         )
         .map_err(|e| anyhow::anyhow!(e))?;
         let new_connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-        // OnceLock::set is racy across threads — if two threads race to
-        // initialize, only the first wins, the other reuses the winner's value.
-        let _ = self.cached_connector.set(new_connector.clone());
-        Ok(self
-            .cached_connector
-            .get()
-            .cloned()
-            .unwrap_or(new_connector))
+        // If another thread initialized first, set() fails — just use their value.
+        self.cached_connector.set(new_connector).ok();
+        Ok(self.cached_connector.get().cloned().unwrap_or_else(|| {
+            // SAFETY: we called set() (potentially won the race) or another
+            // thread did. In either case, OnceLock is populated.
+            unreachable!("OnceLock must be populated after set or a racing set")
+        }))
     }
 
     /// Connect to the target address with TLS.

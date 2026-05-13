@@ -71,10 +71,7 @@ impl AsyncWrite for QuicBiStream {
     }
 }
 
-// SAFETY: quinn::SendStream and quinn::RecvStream are Send when the underlying connection is Send.
-// quinn::Connection is Send, and we only store owned handles to a single connection.
-#[allow(unsafe_code)]
-unsafe impl Send for QuicBiStream {}
+
 
 #[derive(Debug, Clone)]
 pub struct QuicConnector {

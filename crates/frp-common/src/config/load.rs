@@ -23,29 +23,35 @@ pub enum ConfigFormat {
 /// ```
 #[must_use]
 pub fn render_env_vars(content: &str) -> String {
-    let mut result = content.to_string();
+    const PREFIX: &str = "{{ .Envs.";
+    const SUFFIX: &str = "}}";
 
-    while let Some(start) = result.find("{{ .Envs.") {
-        let Some(offset) = result[start..].find("}}") else {
-            break;
-        };
-        let end = start + offset + 2;
-
-        let template = &result[start..end];
-        let var_name = template
-            .strip_prefix("{{ .Envs.")
-            .and_then(|s| s.strip_suffix("}}"))
-            .map(|s| s.trim().to_string());
-
-        if let Some(name) = var_name {
-            let value = std::env::var(&name).unwrap_or_default();
-            result.replace_range(start..end, &value);
-        } else {
-            break;
-        }
+    if !content.contains(PREFIX) {
+        return content.to_string();
     }
 
-    result
+    let mut output = String::with_capacity(content.len());
+    let mut rest = content;
+
+    while let Some(prefix_pos) = rest.find(PREFIX) {
+        output.push_str(&rest[..prefix_pos]);
+
+        let after_prefix = &rest[prefix_pos + PREFIX.len()..];
+        let Some(suffix_pos) = after_prefix.find(SUFFIX) else {
+            output.push_str(&rest[prefix_pos..]);
+            rest = "";
+            break;
+        };
+
+        let var_name = after_prefix[..suffix_pos].trim();
+        let value = std::env::var(var_name).unwrap_or_default();
+        output.push_str(&value);
+
+        rest = &after_prefix[suffix_pos + SUFFIX.len()..];
+    }
+
+    output.push_str(rest);
+    output
 }
 
 /// Render environment variables and then parse config.
